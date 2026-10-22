@@ -64,6 +64,7 @@ typedef DeepmdPlugin::CalcDeepmdForceKernel KernelBase;
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>      // scanning the standard-named products directory
+#include <sys/stat.h>    // checking that DPCE_PLAN names a directory that exists
 #include <map>
 #include <memory>
 #include <string>
@@ -236,7 +237,23 @@ bool scan_products(const string& root, const string& stem, int natoms, const str
 // 1296-atom system, which does not error but returns plausible wrong forces.
 string resolve_plan_dir(const string& graph_file, int natoms) {
     const char* env = getenv("DPCE_PLAN");
-    if (env && env[0]) return string(env);
+    if (env && env[0]) {
+        // An explicit directory wins, but it has to be one.  Checked here rather than
+        // left to the caller, which would report "backend.json is missing" -- true, and
+        // no help at all to someone whose DPCE_PLAN still points at the old
+        // results/plan/<tag> layout, which is the whole reason this variable is worth
+        // naming in an error.
+        struct stat st;
+        if (stat(env, &st) != 0 || !S_ISDIR(st.st_mode))
+            throw OpenMMException(
+                std::string("DpceIrForce: DPCE_PLAN names a directory that is not "
+                            "there: ") + env +
+                "\n  It is set in the environment and takes precedence over everything "
+                "else.  Unset it to let the engine find the products under "
+                "products/<model>/n<atoms>_<elements>_<precision>/, or point it at a "
+                "directory that exists.");
+        return string(env);
+    }
 
     const char* root_env = getenv("DPCE_PRODUCTS");
     const string root = (root_env && root_env[0])
