@@ -75,12 +75,13 @@ DPCE_FP=float     # float32 引擎
 
 ```bash
 DPCE_FP=float bash scripts/build_all.sh      # 编译期开关，只在这一步
-cd src && python tools/export_products.py graph-compress --pdb ../input/mix.pdb
+python src/tools/export_products.py graph-compress --pdb input/mix.pdb
 ```
 
 **导出那一步不用再告诉它精度** —— 它去问刚编出来的库本身
 （`dpce_se_a_elem_size()`），产物按真实宽度定型与命名。
-老的 `DPCE_FP=float bash scripts/export_model.sh <tag>` 仍可用，是同一件事。
+老的 `bash scripts/export_model.sh <tag>` 仍可用，但它是**另一套布局**（写 `results/`
+和 `models/<tag>.plan`，不写 `products/`），不能和上面这条混着用 —— 见 `docs/01` §1。
 
 **fp64 不是被拿掉了——它还在，是一条命令。** 精度敏感的场合用默认的 fp64。
 另外，无论哪个引擎：
@@ -109,10 +110,8 @@ export DPCE_FP=float            # 消费卡（4090/3090）用 float；数据中�
 bash scripts/build_all.sh       # 认准末尾的 BUILD_OK / STANDALONE_OK / NO_TF_DEPENDENCY_OK
 
 # 2. 导出（产物落在 products/<模型名>/n<原子数>_<元素>_<精度>/）
-#    必须在 src/ 下跑；必须点名结构，因为 input/ 里不止一个 .pdb
-cd src
-python tools/export_products.py graph-compress --pdb ../input/mix.pdb
-cd ..
+#    必须点名结构，因为 input/ 里不止一个 .pdb；不给会被拒绝并列出候选
+python src/tools/export_products.py graph-compress --pdb input/mix.pdb
 
 # 3. 跑 200 ps 真实 MD
 bash scripts/run_production.sh graph-compress 200
@@ -150,12 +149,18 @@ src/         源码
   tests/       测试 harness
 models/      两个压缩水模型 + 放 .pb 的地方（tag = 文件名去掉 .pb）
 input/       起始结构（PDB）
-results/     所有派生产物（可随时整个删掉重来）
+products/    导出产物，按 <模型>/n<原子数>_<元素>_<精度>/ 分目录（可整个删掉重来）
+results/     跑出来的东西：prod/ 下是 MD 的 log/json/dcd，ir/ 是导出的中间产物
+             （用旧的 export_model.sh 还会多出 plan/ 和 perf/，见 docs/01 §1）
 docs/        01–07 是使用文档；附录/ 是背景材料，跑 MD 不用读
 ```
 
 **包内没有任何绝对路径。** 整棵树可以随便挪，`DPCE_ROOT` 由 `scripts/env.sh`
 按自己的位置推出来。
+
+**但树里会长东西**：编译把 `.so` 落进 `src/`，导出把产物写进 `products/`、
+把 `models/<tag>.plan` 软链写到 `models/` 下。想要一份只读的交付物、或者要同时跑
+两份互不干扰的，先 `cp -r` 一份再在里面干活。
 
 ## 它到底有多通用
 

@@ -12,8 +12,9 @@
 #   results/perf/aoti_<tag>.pt2   the same, AOTInductor-compiled (Inductor's fused
 #                                 Triton kernels baked in; this is the fastest one)
 #
-# The AOTI step compiles for several minutes and is the one that matters for speed:
-# measured on a V100S the fitting net runs 1.339 ms as AOTI against 1.518 ms traced.
+# The AOTI step is the slow one -- ~18 s for the 2592-atom water model on a 4090D, more
+# for bigger fitting nets -- and it is the one that matters for speed: measured on a
+# V100S the fitting net runs 1.339 ms as AOTI against 1.518 ms traced.
 # It is also the only step that needs an idle GPU to time -- compiling does not, so
 # skip the timing unless the card is free.
 set -e
@@ -42,10 +43,9 @@ if [ "$1" = "--no-aoti" ]; then
 fi
 
 echo
-echo "=== [4/4] AOTInductor (minutes) ==="
+echo "=== [4/4] AOTInductor (a few seconds to a few minutes) ==="
 # Inductor links the generated C++ against -lcuda, and the toolkit ships libcuda.so
-# only as a stub.  Without this the step dies in collect2 with `cannot find -lcuda`,
-# several minutes in.
+# only as a stub.  Without this the step dies in collect2 with `cannot find -lcuda`.
 export LIBRARY_PATH="$DPCE_CUDA_STUBS${LIBRARY_PATH:+:$LIBRARY_PATH}"
 python tools/export_aoti.py "$TAG"
 

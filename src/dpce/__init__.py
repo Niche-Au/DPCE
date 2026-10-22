@@ -76,6 +76,37 @@ def _resolve_pdb(pdb):
     return resolve_structure(pdb)
 
 
+def pdb_from_topology(topology, path):
+    """Write a minimal PDB describing a topology, for callers who never had one.
+
+    The export reads exactly two things from a structure: how many atoms there are, and
+    what element each one is.  A topology knows both, and knows them better -- it is what
+    the simulation will actually run.  Writing them out is what lets a caller who only
+    ever had a topology (which is every caller of the stock class) use this engine
+    without being asked for a file they do not have.
+
+    Coordinates are left at the origin.  Nothing downstream reads them, and inventing
+    plausible ones would be worse than obviously-placeholder ones.  The element column is
+    filled from the topology's own elements, which is the part that matters: a PDB whose
+    element column is blank is the reason `read_pdb` once handed the export an empty
+    element name.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("REMARK   generated from an OpenMM Topology; coordinates are placeholders\n")
+        f.write("CRYST1%9.3f%9.3f%9.3f%7.2f%7.2f%7.2f P 1           1\n"
+                % (1.0, 1.0, 1.0, 90.0, 90.0, 90.0))
+        for i, atom in enumerate(topology.atoms(), 1):
+            el = atom.element.symbol if atom.element is not None else atom.name[:1]
+            res = atom.residue
+            f.write("ATOM  %5d %-4s%1s%3s %1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
+                    % (i, atom.name[:4], " ", (res.name or "UNK")[:3],
+                       (res.chain.id or "A")[:1], res.index + 1,
+                       0.0, 0.0, 0.0, 1.00, 0.00, el[:2]))
+        f.write("END\n")
+    return path
+
+
 def _load_adapter(adapter=None, standalone=True):
     """Load the engine, over the stock plugin or on its own.
 

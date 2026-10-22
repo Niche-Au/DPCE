@@ -25,8 +25,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ir.paths import (MIX_PDB, atypes_from_names,             # noqa: E402
-                     package, torchscript_path)
+from ir.paths import (atypes_from_names,                     # noqa: E402
+                     package, resolve_structure, torchscript_path)
 from ir.torch_backend import TorchEnergyDAG, load_ir_package   # noqa: E402
 from tools.perf_round import read_pdb, engine_order            # noqa: E402
 
@@ -59,7 +59,7 @@ def main():
         else torch.float64
     out = sys.argv[2] if len(sys.argv) > 2 else torchscript_path(tag, dt)
 
-    coords, box3, names = read_pdb(MIX_PDB)
+    coords, box3, names = read_pdb(resolve_structure())
     natoms = len(names)
     ir, T = load_ir_package(package(tag))
     atypes = atypes_from_names(names, ir["model"]["type_map"])

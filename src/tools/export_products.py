@@ -307,8 +307,33 @@ def export(tag, root=None, force=False, no_aoti=False, pdb=None):
                 LOG.info("[4/5] AOTInductor  (skipped: --no-aoti)")
             else:
                 LOG.info("[4/5] AOTInductor (this is the slow one)")
-                _run([_python(), os.path.join(_SRC, "tools", "export_aoti.py"), tag],
-                     env, _SRC, "aoti")
+                try:
+                    _run([_python(), os.path.join(_SRC, "tools", "export_aoti.py"), tag],
+                         env, _SRC, "aoti")
+                except RuntimeError as exc:
+                    # AOTInductor traces the fitting net through torch.export, and a
+                    # model whose fitting net carries a residual head does not survive
+                    # that trace -- it dies inside torch with "Unexpectedly found a
+                    # <class 'torch.Tensor'> in the inputs".  One of the two models that
+                    # ship with this package is such a model, so failing here without a
+                    # way forward means the default export of a shipped model is a dead
+                    # end.  The TorchScript artifact was written by the previous step and
+                    # is a complete, working fitting net (12% slower per call, measured on
+                    # a V100S); runtime.json records which kind is in use, so nothing
+                    # downstream is misled about what it got.
+                    LOG.warning("")
+                    LOG.warning("  %s", "=" * 74)
+                    LOG.warning("  AOTInductor could not compile this model.")
+                    LOG.warning("  Falling back to the TorchScript fitting net, which is "
+                                "already written")
+                    LOG.warning("  and works -- the run will be slower, not wrong.  "
+                                "runtime.json records")
+                    LOG.warning("  which kind is in use.  Re-run with --no-aoti to skip "
+                                "this step, or")
+                    LOG.warning("  expect this banner on every rebuild of this model.")
+                    LOG.warning("  reason: %s", exc)
+                    LOG.warning("  %s", "=" * 74)
+                    LOG.warning("")
             LOG.info("[4/5] runtime.json")
             _run([_python(), os.path.join(_SRC, "tools", "write_runtime_json.py"), tag],
                  env, _SRC, "runtime")
@@ -333,6 +358,13 @@ def export(tag, root=None, force=False, no_aoti=False, pdb=None):
                 import shutil
                 shutil.rmtree(final)
             os.replace(stage, final)
+            # Which fitting net landed, in one line.  AOTI is the fast path and
+            # TorchScript the fallback, and the difference is invisible at run time --
+            # the adapter reads the kind out of runtime.json either way -- so the export
+            # is the only place a user can see that they did not get what they expected.
+            _rt = json.load(open(os.path.join(final, "runtime.json")))
+            LOG.info("[5/5] fitting net: %s  (%s)", _rt.get("fitting"),
+                     _rt.get("fitting_kind"))
         except BaseException:
             import shutil
             shutil.rmtree(stage, ignore_errors=True)

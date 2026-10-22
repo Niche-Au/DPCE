@@ -235,7 +235,7 @@ bool scan_products(const string& root, const string& stem, int natoms, const str
 // both in the name lets this function choose without reading JSON, and -- the reason it
 // is not merely cosmetic -- it is what stops a 2592-atom artifact from being handed to a
 // 1296-atom system, which does not error but returns plausible wrong forces.
-string resolve_plan_dir(const string& graph_file, int natoms) {
+string resolve_plan_dir(const string& graph_file, int natoms, string* why_out = NULL) {
     const char* env = getenv("DPCE_PLAN");
     if (env && env[0]) {
         // An explicit directory wins, but it has to be one.  Checked here rather than
@@ -268,9 +268,18 @@ string resolve_plan_dir(const string& graph_file, int natoms) {
         return dir;
     }
     fprintf(stderr, "[dpce-ir] %s\n", why.c_str());
-    fprintf(stderr, "[dpce-ir]   build them with:  python tools/export_products.py %s\n",
+    fprintf(stderr,
+            "[dpce-ir]   build them with:  python src/tools/export_products.py %s "
+            "--pdb <structure>\n"
+            "[dpce-ir]   (run from the package root; --pdb is required whenever input/ "
+            "holds more than one .pdb)\n",
             stem_of(graph_file).c_str());
     fflush(stderr);
+    // Carried to the caller so that if the legacy fallback below turns out to be a dead
+    // end too, the exception can lead with this -- the actual cause -- instead of with
+    // "backend.json is missing", which names a symptom of the old layout and sends the
+    // reader off to re-run an exporter that was never the problem.
+    if (why_out) *why_out = why;
 
     size_t dot = graph_file.find_last_of('.');
     size_t slash = graph_file.find_last_of("/\\");
@@ -447,12 +456,19 @@ void CudaCalcDpceForceKernel::initialize(const System& system, const ForceType& 
     // The planner decides (指导_v3 §8 G4) and export_plan.py records the answer next to
     // the plan.  Reading it here rather than re-deriving it keeps one authority: the
     // adapter cannot disagree with the planner about what the model is.
-    const string dir = resolve_plan_dir(force.getDeepmdGraphFile(), natoms_);
+    string no_products;
+    const string dir = resolve_plan_dir(force.getDeepmdGraphFile(), natoms_, &no_products);
     {
         FILE* f = fopen((dir + "/backend.json").c_str(), "rb");
-        if (!f)
+        if (!f) {
+            if (!no_products.empty())
+                throw OpenMMException(
+                    "DpceIrForce: " + no_products +
+                    "\n  (the engine then looked for a pre-products plan directory at " +
+                    dir + ", and there is none.  The line above is the thing to fix.)");
             throw OpenMMException("DpceIrForce: " + dir + "/backend.json is missing; the "
                                   "plan directory must come from tools/export_plan.py");
+        }
         std::string js;
         char buf[4096];
         size_t got;

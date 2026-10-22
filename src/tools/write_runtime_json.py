@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ir.paths import ROOT, plan_dir                      # noqa: E402
 from tools.perf_round import read_pdb                    # noqa: E402
-from ir.paths import MIX_PDB                             # noqa: E402
+from ir.paths import resolve_structure                   # noqa: E402
 
 
 def _rel(target, base):
@@ -108,7 +108,7 @@ def write(tag, elem_size=None):
     if elem_size is None:
         elem_size = 4 if "_f32" in os.path.basename(fitting) else 8
 
-    coords, box3, names = read_pdb(MIX_PDB)
+    coords, box3, names = read_pdb(resolve_structure())
     meta = {
         "graph": _rel(os.environ.get("DPCE_GRAPH", ""), pd),
         "natoms": len(names),

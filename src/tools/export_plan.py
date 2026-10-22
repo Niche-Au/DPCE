@@ -21,8 +21,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ir import seabin                                     # noqa: E402
-from ir.paths import (MIX_PDB, atypes_from_names,         # noqa: E402
-                     package, plan_dir)
+from ir.paths import (atypes_from_names,                  # noqa: E402
+                     package, plan_dir, resolve_structure)
 from ir.planbin import PlanWriter                         # noqa: E402
 from ir.planner import Planner                            # noqa: E402
 from ir.schema import load_package                        # noqa: E402
@@ -41,7 +41,10 @@ def export(tag, outdir=None, atypes=None, fuse=True, sort_types=True):
     order the adapter will use, and atypes.bin is written next to it so the adapter can
     refuse to run if they ever disagree.
     """
-    coords, box3, names = read_pdb(MIX_PDB)
+    # `resolve_structure`, not the lenient `pdb_path`: this is the step that decides how
+    # big the plan is, and a plan built for the wrong atom count is the failure that
+    # surfaces three steps later as "atypes.bin is the wrong length".
+    coords, box3, names = read_pdb(resolve_structure())
     natoms = len(names)
     pkg = package(tag)
     ir, T, _ = load_package(pkg)
