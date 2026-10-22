@@ -3,10 +3,9 @@
 #
 #   bash scripts/run_production.sh <tag> [ps] [engine]
 #
-#   tag      a model that has been exported (models/<tag>.pb + results/plan/<tag>/)
+#   tag      a model that has been exported (models/<tag>.pb, products/<tag>/n.../)
 #   ps       production length in picoseconds.  Omit it in cooling mode -- the length
 #            then follows from the cooling curve in md_config.py
-#   engine   aoti (default) | torch | chain   -- which fitting-net engine to use
 #
 # **Every physical parameter lives in <package>/md_config.py.**  Edit that file; there is
 # nothing to pass on the command line and nothing hidden in the code.  The run prints
@@ -26,8 +25,20 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 
-TAG=${1:?usage: run_production.sh <tag> [ps] [aoti|torch|chain]}
-ENGINE=${3:-aoti}
+TAG=${1:?usage: run_production.sh <tag> [ps]}
+
+# The third argument used to select the fitting-net engine (aoti | torch | chain).  It no
+# longer selects anything: the adapter finds the products by scanning the standard-named
+# directory, and runtime.json inside records which artifact to load.  Refused rather than
+# ignored -- someone passing `chain` meant something by it, and silently running a
+# different engine is the failure mode this project keeps having to fix.
+if [ -n "${3:-}" ]; then
+    echo "run_production.sh: third argument '$3' is no longer used." >&2
+    echo "  The fitting net is whatever the plan's runtime.json records, and the plan is" >&2
+    echo "  found by scanning products/<model>/n<atoms>_<elements>_<precision>/." >&2
+    echo "  Drop the argument, or set DPCE_TORCH explicitly to override the recorded one." >&2
+    exit 2
+fi
 
 # ps is optional on purpose: in cooling mode the length follows from the cooling curve in
 # md_config.py, and production_md.py only reads PS when it is running at constant
@@ -41,25 +52,20 @@ export DPCE_PDB=${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}
 
 export DPCE_ADAPTER=$DPCE_ROOT/src/adapters/openmm_ir/libOpenMMDpceIrCUDA.so
 [ -f "$DPCE_ADAPTER" ] || { echo "not built: $DPCE_ADAPTER  (run scripts/build_all.sh)" >&2; exit 2; }
-export DPCE_PLAN=$DPCE_ROOT/results/plan/$TAG
 
-# The artifact name carries the dtype, and the dtype is whatever the descriptor module
-# was built as -- so it is asked of the library rather than spelled out here.  Naming
-# aoti_<tag>.pt2 directly meant an fp32 build silently picked up the fp64 artifact.
-_dt_path() {   # $1 = aoti | torchscript
-  python -c "
-import sys; sys.path.insert(0, '$DPCE_ROOT/src')
-from ir.paths import aoti_path, torchscript_path
-from ir.torch_chain import engine_dtype
-d = engine_dtype()
-print(aoti_path('$TAG', d) if '$1' == 'aoti' else torchscript_path('$TAG', d))"
-}
-case "$ENGINE" in
-  aoti)  export DPCE_TORCH=$(_dt_path aoti) ;;
-  torch) export DPCE_TORCH=$(_dt_path torchscript) ;;
-  chain) : ;;
-  *) echo "unknown engine: $ENGINE" >&2; exit 2 ;;
-esac
+# DPCE_PLAN and DPCE_TORCH are deliberately NOT set here.
+#
+# They used to be, pointing at results/plan/<tag> and results/perf/<artifact> -- the
+# layout of the older exporter.  The current one writes
+# products/<model>/n<atoms>_<elements>_<precision>/, so those two paths were simply
+# wrong, and because this script exported them the caller could not unset them from
+# outside: every invocation died at Context creation with "DPCE_PLAN names a directory
+# that is not there".
+#
+# Neither is needed.  The adapter resolves the plan by scanning the standard-named
+# directory, and reads the fitting-net artifact out of the runtime.json sitting beside it.
+# A caller who wants to point somewhere specific can still export either variable before
+# running this script -- they are honoured when present, and only when present.
 
 mkdir -p "$DPCE_ROOT/results/prod"
 export OUT=${OUT:-$DPCE_ROOT/results/prod/${TAG}_prod}

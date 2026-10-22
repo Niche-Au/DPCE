@@ -3,15 +3,23 @@
 #
 #   bash scripts/build_all.sh
 #
-# Three shared libraries come out, and they are three because they have three different
-# jobs:
+# Five shared libraries come out.  Three are the engine, split because they have three
+# different jobs:
 #
 #   src/generic/libdpce_se_a.so     the descriptor: tabulated se_e2_a + neighbour list
 #   src/generic/libdpce_generic.so  the energy DAG interpreter, driven by a plan
 #   src/torch_shim/libdpce_torch.so the C ABI in front of a TorchScript / AOTI artifact
-#   src/adapters/openmm_ir/libOpenMMDpceIrCUDA.so   the OpenMM Force, linking all three
 #
-# Read-only with respect to the Python environment and to the stock OpenMMDeepmdPlugin.
+# and two are adapters, which are two ways in rather than two versions:
+#
+#   .../openmm_ir/libOpenMMDpceIrCUDA.so     overrides the stock plugin's kernel, and
+#                                            therefore links the stock plugin
+#   .../openmm_ir/libDpceForceStandalone.so  carries its own Force and links no part of
+#                                            it, so no TensorFlow runtime is loaded
+#
+# A caller loads one adapter, not both.
+#
+# The Python environment and the stock OpenMMDeepmdPlugin are never written to.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"

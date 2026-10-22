@@ -37,7 +37,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from ir import products as P                                        # noqa: E402
-from ir.paths import GRAPHS, ROOT, pdb_path                         # noqa: E402
+from ir.paths import GRAPHS, ROOT, resolve_structure              # noqa: E402
 
 LOG = logging.getLogger("dpce.export")
 
@@ -194,7 +194,10 @@ def export(tag, root=None, force=False, no_aoti=False, pdb=None):
     if model is None:
         raise KeyError("no model '%s' in models/ (found: %s)"
                        % (tag, ", ".join(sorted(GRAPHS)) or "nothing"))
-    pdb = pdb or pdb_path()
+    # Strict: an input/ with more than one structure is refused rather than resolved
+    # by sort order.  Picking one is how a product set for the wrong atom count gets
+    # built silently.
+    pdb = resolve_structure(pdb)
 
     prec = P.engine_precision()
     LOG.info("model      : %s", model)
@@ -371,8 +374,16 @@ def _check_fitting(d):
         raise RuntimeError("runtime.json points at a fitting net that is not there: %s"
                            % fit)
     if not fit:
-        LOG.warning("no fitting net artifact was found; only path=chain could run")
-        return
+        # Not a warning.  The export always writes at least the TorchScript artifact, so
+        # a runtime.json with no fitting net means either the search found the wrong names
+        # or the directory predates that bug being fixed -- in both cases the products
+        # cannot run, and a warning here is what let a broken fp64 export ship with exit
+        # code 0.  Raising also makes the reuse path rebuild such a directory instead of
+        # handing it back.
+        raise RuntimeError(
+            "runtime.json records no fitting net, so these products cannot run: "
+            "the engine would fall back to the plan interpreter, which is not supported "
+            "for an fp32 build.  Re-export (delete the directory or pass --force).")
 
     # The fitting net must be the same width as the engine.  An artifact of the wrong
     # width is not rejected anywhere downstream -- `from_blob` reinterprets the buffer

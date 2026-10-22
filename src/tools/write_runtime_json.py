@@ -56,24 +56,57 @@ def write(tag, elem_size=None):
     pd = plan_dir(tag)
     os.makedirs(pd, exist_ok=True)
 
-    # Which artifact, and which flavour.  Searched by name rather than through
-    # ir.paths.aoti_path / torchscript_path, which take a torch dtype object and are
-    # keyed to how the package builds them; this tool only needs to know what exists on
-    # disk, and naming the files directly keeps it from breaking if those helpers change.
-    # AOTI wins over TorchScript when both exist, matching how the runtime has always
-    # chosen (aoti_path's own docstring).
+    # Which artifact, and which flavour.  AOTI wins over TorchScript when both exist,
+    # which is what the runtime has always done.
+    #
+    # ★ The naming convention, stated once because getting it wrong is silent:
+    #
+    #     aoti_<tag>_f32.pt2   torch_<tag>_f32.pt     <- fp32 build
+    #     aoti_<tag>.pt2       torch_<tag>.pt         <- fp64 build
+    #
+    # The fp32 artifact carries the suffix and the fp64 one does NOT.  An earlier version
+    # of this function searched for "_f32" and "_f64" pairings, which means that on a
+    # default (fp64) build none of its four candidates matched, `fitting` was written as
+    # null, and the products could not run -- with one warning line and exit code 0.  The
+    # name is now built from the engine's own width rather than guessed, and the other
+    # width is kept as a fallback for a tree that was exported before this was fixed.
     from ir.paths import PERF_DIR
+    if elem_size is None:
+        try:
+            from ir.products import engine_elem_size
+            elem_size = engine_elem_size()
+        except Exception:
+            elem_size = None
+    want = [] if elem_size is None else ["_f32" if elem_size == 4 else ""]
+    for s in ("", "_f32"):
+        if s not in want:
+            want.append(s)
+
     fitting, kind = None, None
-    for suffix, k in (("_f32.pt2", "aoti"), ("_f64.pt2", "aoti"),
-                      ("_f32.pt", "torchscript"), ("_f64.pt", "torchscript")):
-        base = ("aoti_%s" % tag) if suffix.endswith(".pt2") else ("torch_%s" % tag)
-        p = os.path.join(PERF_DIR, base + suffix)
-        if os.path.exists(p):
-            fitting, kind = p, k
+    for s in want:
+        for base, k in (("aoti_%s%s.pt2" % (tag, s), "aoti"),
+                        ("torch_%s%s.pt" % (tag, s), "torchscript")):
+            p = os.path.join(PERF_DIR, base)
+            if os.path.exists(p):
+                fitting, kind = p, k
+                break
+        if fitting:
             break
 
+    # Finding nothing is a bug, not a state to record.  The export always produces at
+    # least the TorchScript artifact, so a plan directory with no fitting net beside it
+    # means the search looked for the wrong names -- and writing `null` into runtime.json
+    # would turn that into a run that cannot start, several steps later.
+    if fitting is None:
+        raise RuntimeError(
+            "no fitting-net artifact found in %s for tag '%s'%s.  The export produces at "
+            "least torch_%s.pt; none of the expected names exist, so the search is "
+            "looking for the wrong thing rather than the artifact being absent."
+            % (PERF_DIR, tag, "" if elem_size is None else " at elem_size %d" % elem_size,
+               tag))
+
     if elem_size is None:
-        elem_size = 4 if "f32" in os.path.basename(fitting or "") else 8
+        elem_size = 4 if "_f32" in os.path.basename(fitting) else 8
 
     coords, box3, names = read_pdb(MIX_PDB)
     meta = {

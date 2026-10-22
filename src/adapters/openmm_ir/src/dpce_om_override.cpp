@@ -632,15 +632,28 @@ void CudaCalcDpceForceKernel::initialize(const System& system, const ForceType& 
             fclose(f);
             size_t p = js.find("\"fitting\"");
             if (p != std::string::npos) {
-                size_t q1 = js.find('"', js.find(':', p));
-                size_t q2 = (q1 == std::string::npos) ? std::string::npos
-                                                      : js.find('"', q1 + 1);
-                if (q2 != std::string::npos) {
-                    std::string v = js.substr(q1 + 1, q2 - q1 - 1);
-                    if (!v.empty() && v != "null") {
-                        if (v[0] != '/' && !(v.size() > 1 && v[1] == ':'))
-                            v = dir + "/" + v;
-                        torch_from_meta = v;
+                // Skip to the value and require it to actually BE a string.
+                //
+                // The previous version looked for the next '"' after the ':' without
+                // checking what it landed on.  `"fitting": null` has no quote on its line,
+                // so the search walked into the following key and used `fitting_kind` as
+                // the artifact path -- and the resulting error named a file called
+                // "fitting_kind".  There is no value here that a "is it null" test can
+                // catch, because the string was never "null"; what has to be checked is
+                // the character the search stopped on.
+                size_t c = js.find(':', p);
+                if (c != std::string::npos) {
+                    size_t v0 = js.find_first_not_of(" \t\r\n", c + 1);
+                    if (v0 != std::string::npos && js[v0] == '"') {
+                        size_t v1 = js.find('"', v0 + 1);
+                        if (v1 != std::string::npos) {
+                            std::string v = js.substr(v0 + 1, v1 - v0 - 1);
+                            if (!v.empty()) {
+                                if (v[0] != '/' && !(v.size() > 1 && v[1] == ':'))
+                                    v = dir + "/" + v;
+                                torch_from_meta = v;
+                            }
+                        }
                     }
                 }
             }

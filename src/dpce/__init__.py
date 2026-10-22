@@ -69,64 +69,11 @@ def available():
 
 
 def _resolve_pdb(pdb):
-    """The structure to size the products by -- and never a guess between candidates.
-
-    `ir.paths.pdb_path()` takes the first .pdb in input/, which is right when there is
-    one and silently wrong when there are several: a package holding `ice.pdb`,
-    `ice_II.pdb` and `mix.pdb` would build 1296-atom products for a 2592-atom run, and
-    nothing downstream objects -- the force kernel writes into buffers sized for the
-    other system and the numbers come out plausible.  So an ambiguous input/ is refused
-    here, where the message can name the candidates, rather than resolved by sort order.
-    """
-    if pdb:
-        p = os.path.abspath(pdb)
-        if not os.path.isfile(p):
-            raise IOError("no such structure: %s" % p)
-        return p
-    env = os.environ.get("DPCE_PDB")
-    if env:
-        return os.path.abspath(env)
-    d = os.path.join(ROOT, "input")
-    found = sorted(f for f in os.listdir(d) if f.endswith(".pdb")) if os.path.isdir(d) else []
-    if len(found) == 1:
-        return os.path.join(d, found[0])
-    if not found:
-        raise IOError("no .pdb in %s and none given: pass pdb=<path>" % d)
-    raise ValueError(
-        "%s holds %d structures, so which system these products are for cannot be "
-        "inferred.  Pass pdb=<path> (or set DPCE_PDB), or keep one .pdb in input/.\n"
-        "  candidates: %s" % (d, len(found), ", ".join(found)))
-
-
-def pdb_from_topology(topology, path):
-    """Write a minimal PDB describing a topology, for callers who never had one.
-
-    The export reads exactly two things from a structure: how many atoms there are, and
-    what element each one is.  A topology knows both, and knows them better -- it is what
-    the simulation will actually run.  Writing them out is what lets a caller who only
-    ever had a topology (which is every caller of the stock class) use this engine
-    without being asked for a file they do not have.
-
-    Coordinates are left at the origin.  Nothing downstream reads them, and inventing
-    plausible ones would be worse than obviously-placeholder ones.  The element column is
-    filled from the topology's own elements, which is the part that matters: a PDB whose
-    element column is blank is the reason `read_pdb` once handed the export an empty
-    element name.
-    """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write("REMARK   generated from an OpenMM Topology; coordinates are placeholders\n")
-        f.write("CRYST1%9.3f%9.3f%9.3f%7.2f%7.2f%7.2f P 1           1\n"
-                % (1.0, 1.0, 1.0, 90.0, 90.0, 90.0))
-        for i, atom in enumerate(topology.atoms(), 1):
-            el = atom.element.symbol if atom.element is not None else atom.name[:1]
-            res = atom.residue
-            f.write("ATOM  %5d %-4s%1s%3s %1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
-                    % (i, atom.name[:4], " ", (res.name or "UNK")[:3],
-                       (res.chain.id or "A")[:1], res.index + 1,
-                       0.0, 0.0, 0.0, 1.00, 0.00, el[:2]))
-        f.write("END\n")
-    return path
+    """Kept as a thin alias: the rule lives in ir.paths now, so the Python entry point
+    and the command-line exporter cannot disagree about which structure is in use --
+    which they did, and the exporter's half had no check at all."""
+    from ir.paths import resolve_structure
+    return resolve_structure(pdb)
 
 
 def _load_adapter(adapter=None, standalone=True):

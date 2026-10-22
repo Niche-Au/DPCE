@@ -206,16 +206,12 @@ print("=" * 78, flush=True)
 print("MODE %s   MODEL %s   %d atoms" % (MODE, os.path.basename(MODEL), natoms), flush=True)
 print("  integrator : LangevinMiddle %.3f K   gamma=%.3f/ps   dt=%.4f fs"
       % (cfg.TEMP, cfg.FRICTION, cfg.DT), flush=True)
-if BAROSTAT == "z":
-    print("  barostat   : anisotropic, P = (0, 0, %.4g) bar, axes that may change: %s"
-          % (cfg.PRESSURE,
-             " ".join(n for n, on in (("X", cfg.SCALE_X), ("Y", cfg.SCALE_Y),
-                                      ("Z", cfg.SCALE_Z)) if on) or "(none)"),
-          flush=True)
-elif BAROSTAT == "xyz":
-    print("  barostat   : isotropic, P = %.4g bar" % cfg.PRESSURE, flush=True)
-else:
-    print("  barostat   : none (constant volume)", flush=True)
+# `baro_desc` was already built, per branch, when the barostat was created.  This used
+# to re-derive the same thing from a shorter list of accepted spellings, so every value
+# outside that list -- iso, aniso, flex -- printed "none (constant volume)" while the
+# barostat was in fact installed.  A run that reports no barostat when it has one is
+# worse than no report at all: it reads as "the setting was ignored".
+print("  barostat   : %s" % baro_desc, flush=True)
 if _overridden:
     print("  env overrides applied to: %s" % ", ".join(_overridden), flush=True)
 print("  config     : %s" % _CFG_FILE, flush=True)
@@ -224,10 +220,10 @@ warnings = []
 if BAROSTAT == "none" and cfg.PRESSURE != 1.0:
     warnings.append("PRESSURE=%.4g is set but BAROSTAT is \"none\", so there is no "
                     "barostat and the pressure is not used at all." % cfg.PRESSURE)
-if BAROSTAT == "z" and not (cfg.SCALE_X or cfg.SCALE_Y or cfg.SCALE_Z):
+if BAROSTAT in ("z", "aniso", "anisotropic") and not (cfg.SCALE_X or cfg.SCALE_Y or cfg.SCALE_Z):
     warnings.append("SCALE_X/Y/Z are all False with an anisotropic barostat: the box "
                     "can never change size, so the barostat has no effect.")
-if BAROSTAT == "z" and cfg.SCALE_X and cfg.SCALE_Y and cfg.PRESSURE != 0.0:
+if BAROSTAT in ("z", "aniso", "anisotropic") and cfg.SCALE_X and cfg.SCALE_Y and cfg.PRESSURE != 0.0:
     warnings.append("SCALE_X and SCALE_Y are True with P_x = P_y = 0 bar, so those two "
                     "axes are driven toward 0 bar, not toward PRESSURE.  This is "
                     "mix.py's behaviour; for a Z-only barostat set "
@@ -386,26 +382,44 @@ if cooling:
     print("  saved configurations   : %d" % len(saved), flush=True)
 else:
     se = T.std(ddof=1) / np.sqrt(n)      # naive: a LOWER BOUND, ignores correlation
-    quarters = [T[i * n // 4:(i + 1) * n // 4] for i in range(4)]
     sigma_theory = cfg.TEMP * np.sqrt(2.0 / natoms_df)
     verdict = abs(T.mean() - cfg.TEMP) < cfg.TOL_K
     summary.update({"temp_setpoint": cfg.TEMP, "mean_temperature": float(T.mean()),
                     "diff_from_setpoint": float(T.mean() - cfg.TEMP),
                     "sigma_per_frame": float(T.std(ddof=1)),
                     "sigma_theory": float(sigma_theory), "naive_sem": float(se),
-                    "tol_k": cfg.TOL_K, "pass": bool(verdict),
-                    "quarters_mean": [float(q.mean()) for q in quarters],
-                    "quarters_std": [float(q.std(ddof=1)) for q in quarters]})
+                    "tol_k": cfg.TOL_K, "pass": bool(verdict), "log_samples": int(n)})
     print("  log MEAN temperature   : %.3f K" % T.mean(), flush=True)
     print("  difference from setpoint: %+.3f K" % (T.mean() - cfg.TEMP), flush=True)
     print("  per-frame std          : %.3f K   (theory T*sqrt(2/3N) = %.3f K)"
           % (T.std(ddof=1), sigma_theory), flush=True)
     print("  naive SEM (LOWER BOUND): %.3f K" % se, flush=True)
-    print("  quarters mean/std      : %s"
-          % "  ".join("%.3f/%.3f" % (q.mean(), q.std(ddof=1)) for q in quarters),
-          flush=True)
-    print("  |mean - setpoint| < %.1f K : %s"
-          % (cfg.TOL_K, "PASS" if verdict else "FAIL"), flush=True)
+
+    # The quarters check is a drift check: four blocks, and the reader compares them.  It
+    # needs at least two samples in each, and a short run does not have them -- PS=1 with
+    # REPORT=500 gives two samples in total, so three of the four slices came out empty
+    # and the summary printed `nan` for them, along with a numpy warning about an empty
+    # slice.  A run that is too short to say anything should say that, not print `nan`:
+    # the line exists to be read, and `nan` reads as "something went wrong".
+    per_quarter = 2
+    if n >= 4 * per_quarter:
+        quarters = [T[i * n // 4:(i + 1) * n // 4] for i in range(4)]
+        summary.update({"quarters_mean": [float(q.mean()) for q in quarters],
+                        "quarters_std": [float(q.std(ddof=1)) for q in quarters]})
+        print("  quarters mean/std      : %s"
+              % "  ".join("%.3f/%.3f" % (q.mean(), q.std(ddof=1)) for q in quarters),
+              flush=True)
+    else:
+        summary.update({"quarters_mean": None, "quarters_std": None})
+        print("  quarters mean/std      : not computed -- %d log samples, and the check "
+              "needs 4 blocks of %d.  The drift lines above are meaningless at this "
+              "length too." % (n, per_quarter), flush=True)
+
+    print("  |mean - setpoint| < %.1f K : %s%s"
+          % (cfg.TOL_K, "PASS" if verdict else "FAIL",
+             "" if n >= 4 * per_quarter else
+             "   <- not meaningful at %d log samples; this criterion is for a production "
+             "run, not a smoke test" % n), flush=True)
 
 if R is not None:
     summary.update({"density_mean": float(R.mean()), "density_std": float(R.std(ddof=1))})

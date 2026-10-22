@@ -92,6 +92,11 @@ def pdb_path():
     DPCE_PDB overrides it.  Otherwise the single .pdb in input/ is used.  It is only
     read for the atom count and the element names -- the engine takes coordinates and a
     box from whatever is driving it.
+
+    Lenient on purpose: this is a module constant (`MIX_PDB` below) evaluated at import,
+    and raising here would make importing this module fail in any tree that happens to
+    hold more than one structure.  Anything that is about to *decide something* from the
+    structure uses `resolve_structure` instead.
     """
     env = os.environ.get("DPCE_PDB")
     if env:
@@ -101,6 +106,44 @@ def pdb_path():
         if pdbs:
             return os.path.join(INPUT_DIR, pdbs[0])
     return os.path.join(INPUT_DIR, "system.pdb")
+
+
+def resolve_structure(explicit=None):
+    """The structure to size a set of products by -- and never a guess between candidates.
+
+    A package holding more than one .pdb has no single answer to "which system are these
+    products for", and picking one by sort order is how a 1296-atom product set gets built
+    for a 2592-atom run: the export succeeds, the run then fails somewhere else with a
+    message about the plan, and nothing names the structure as the cause.
+
+    So an ambiguous input/ is refused, with the candidates listed.  One implementation,
+    used by both the Python entry point and the exporter -- an earlier version had the
+    check on the Python side only, which is exactly the path the command-line exporter
+    does not take.
+    """
+    if explicit:
+        p = os.path.abspath(explicit)
+        if not os.path.isfile(p):
+            raise IOError("no such structure: %s" % p)
+        return p
+    env = os.environ.get("DPCE_PDB")
+    if env:
+        p = os.path.abspath(env)
+        if not os.path.isfile(p):
+            raise IOError("DPCE_PDB names a file that is not there: %s" % p)
+        return p
+    if os.path.isdir(INPUT_DIR):
+        found = sorted(f for f in os.listdir(INPUT_DIR) if f.endswith(".pdb"))
+        if len(found) == 1:
+            return os.path.join(INPUT_DIR, found[0])
+        if len(found) > 1:
+            raise ValueError(
+                "%s holds %d structures, so which system is being exported cannot be "
+                "inferred.  Pass --pdb <path> (or set DPCE_PDB), or keep one .pdb in "
+                "input/.\n  candidates: %s"
+                % (INPUT_DIR, len(found), ", ".join(found)))
+    raise IOError("no .pdb in %s and none given: pass --pdb <path> or set DPCE_PDB"
+                  % INPUT_DIR)
 
 
 # The v1.4 hand-written engine is a separate, older version of this project.  It is

@@ -75,7 +75,7 @@ DPCE_FP=float     # float32 引擎
 
 ```bash
 DPCE_FP=float bash scripts/build_all.sh      # 编译期开关，只在这一步
-python tools/export_products.py graph-compress
+cd src && python tools/export_products.py graph-compress --pdb ../input/mix.pdb
 ```
 
 **导出那一步不用再告诉它精度** —— 它去问刚编出来的库本身
@@ -97,25 +97,33 @@ fp32 引擎相对 fp64 引擎：`rms(dF)/rms(F) = 2.7e-06`，max|dF| = 0.015 meV
 包里自带两个压缩好的水模型和配套结构，下面几条可以原样跑。
 
 ```bash
-# 0. 依赖：一个有 openmm + OpenMMDeepmdPlugin + deepmd-kit + torch 的 Python 环境，
-#    和一个 CUDA toolkit。路径见 scripts/env.sh（可用环境变量覆盖）。
+# 0. 依赖：一个有 openmm + OpenMMDeepmdPlugin + deepmd-kit + torch 的 Python 环境。
+#    CUDA toolkit 在那个环境里自动找（conda 装的 cuda-toolkit 与系统的
+#    /usr/local/cuda 都认），所以只需要告诉它一个路径：
+export DPCE_ENV=/path/to/conda/env
+export DPCE_ARCH=sm_89          # 按卡设：V100=70 / A100=80 / 3090·4090=86·89
+export DPCE_FP=float            # 消费卡（4090/3090）用 float；数据中心卡用默认 double
+. scripts/env.sh                # 必须在上面几个 export 之后 source
 
 # 1. 编译
-export DPCE_ARCH=sm_89          # 按卡设：V100=70 / A100=80 / 3090·4090=86·89
-DPCE_FP=float bash scripts/build_all.sh
+bash scripts/build_all.sh       # 认准末尾的 BUILD_OK / STANDALONE_OK / NO_TF_DEPENDENCY_OK
 
 # 2. 导出（产物落在 products/<模型名>/n<原子数>_<元素>_<精度>/）
-python tools/export_products.py graph-compress
+#    必须在 src/ 下跑；必须点名结构，因为 input/ 里不止一个 .pdb
+cd src
+python tools/export_products.py graph-compress --pdb ../input/mix.pdb
+cd ..
 
 # 3. 跑 200 ps 真实 MD
 bash scripts/run_production.sh graph-compress 200
 ```
 
-**其实第 2 步可以不做** —— `import dpce; dpce.DPCE("models/graph-compress.pb")`
+**其实第 2 步可以不做** —— `import dpce; dpce.DPCE("models/graph-compress.pb", pdb=...)`
 会自己判断产物在不在、不在就导出。上面写出来是为了让流程看得见。
 
 换自己的模型：把 `.pb` 丢进 `models/`，再走第 2、3 步。
-**没压过的也行**，导出那步会自动帮你跑 `dp compress`（需要 `dp` 在 PATH 上）。
+**没压过的也行**，导出那步会自动跑 `dp compress`
+（需要那台机器上有 `dp`；`env.sh` 自己找到它会记在 `DPCE_DP`，不往 `PATH` 里塞）。
 
 ### 两个适配器库，按运行环境挑
 
