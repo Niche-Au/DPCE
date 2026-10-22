@@ -1,0 +1,12 @@
+# This package is built and run on Linux; the author edits it on Windows.  Without this,
+# `core.autocrlf` rewrites every text file to CRLF on checkout, and a shell script with
+# CRLF line endings fails on the first line with `set: -: invalid option` -- which looks
+# like a syntax error in the script rather than a checkout setting.  Forcing LF on the
+# way in and out means the repository and every working copy agree.
+* text=auto eol=lf
+*.sh  text eol=lf
+*.py  text eol=lf
+*.cu  text eol=lf
+*.cpp text eol=lf
+*.h   text eol=lf
+*.md  text eol=lf

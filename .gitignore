@@ -1,0 +1,16 @@
+# Derived.  Everything here is rebuilt from models/ by the export step, and the
+# biggest of it (tensors.bin) is 37 MB per model.
+products/
+results/
+
+# Auto-compressed copies of models the user dropped in uncompressed.
+models/.compressed/
+
+# Normalised copies of structures, written next to the originals.
+*.norm.pdb
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/

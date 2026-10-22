@@ -1,0 +1,604 @@
+#!/usr/bin/env python
+"""The one thing a caller needs to import.
+
+    import dpce
+
+    dp = dpce.DPCE("models/graph-compress.pb")     # products are built if they are absent
+    system = dp.createSystem(pdb.topology)         # same signature as the stock model
+    sim = Simulation(pdb.topology, system, integ, Platform.getPlatformByName("CUDA"))
+    sim.step(100000)
+
+or, for analysis rather than dynamics:
+
+    E, F, V = dp.eval(coords, box, atypes)         # coords/box in Angstrom, E/F/V in eV
+
+Everything the engine needs is derived from the model path, so nothing here has to be
+configured per run and nothing is written outside the package unless it is asked for.
+
+**Units.** `eval` follows `DeepPot.eval`: coordinates and box in Angstrom, energy in eV,
+forces in eV/Angstrom, virial in eV.  OpenMM users never see these -- OpenMM supplies
+its own units and the adapter converts.
+
+**Which engine actually runs.** Loading this module does not replace anything by itself.
+The adapter is registered under the same kernel name as `OpenMMDeepmdPlugin`'s, and the
+platform hands out the most recently registered one, so the stock plugin has to be
+imported first (it is, by `_load_adapter`) and the adapter second.  A run that shows no
+`[dpce-ir] path=` line in its log is running the stock engine.
+"""
+import json
+import os
+import sys
+
+_SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from ir import products as P                                    # noqa: E402
+from ir.paths import (ADAPTER_LIB, GRAPHS, ROOT,               # noqa: E402
+                      STANDALONE_LIB, pdb_path)
+
+__all__ = ["DPCE", "load", "available"]
+
+_LOADED = [False]
+
+
+def _register_model(model):
+    """Accept a tag ('graph-compress') or a path, and return (tag, path).
+
+    A path outside models/ is added to the registry rather than rejected: the export
+    tools look models up by tag, and a caller who has a .pb somewhere else should not
+    have to copy it first.  The tag is the file's stem either way.
+    """
+    if os.path.sep in model or model.endswith(".pb"):
+        path = os.path.abspath(model)
+        if not os.path.isfile(path):
+            raise IOError("no such model file: %s" % path)
+        tag = os.path.splitext(os.path.basename(path))[0]
+        GRAPHS[tag] = path
+        return tag, path
+    if model not in GRAPHS:
+        raise KeyError("no model '%s' in %s (found: %s)"
+                       % (model, os.path.join(ROOT, "models"),
+                          ", ".join(sorted(GRAPHS)) or "nothing"))
+    return model, GRAPHS[model]
+
+
+def available():
+    """Tags of the models sitting in models/."""
+    return sorted(GRAPHS)
+
+
+def _resolve_pdb(pdb):
+    """The structure to size the products by -- and never a guess between candidates.
+
+    `ir.paths.pdb_path()` takes the first .pdb in input/, which is right when there is
+    one and silently wrong when there are several: a package holding `ice.pdb`,
+    `ice_II.pdb` and `mix.pdb` would build 1296-atom products for a 2592-atom run, and
+    nothing downstream objects -- the force kernel writes into buffers sized for the
+    other system and the numbers come out plausible.  So an ambiguous input/ is refused
+    here, where the message can name the candidates, rather than resolved by sort order.
+    """
+    if pdb:
+        p = os.path.abspath(pdb)
+        if not os.path.isfile(p):
+            raise IOError("no such structure: %s" % p)
+        return p
+    env = os.environ.get("DPCE_PDB")
+    if env:
+        return os.path.abspath(env)
+    d = os.path.join(ROOT, "input")
+    found = sorted(f for f in os.listdir(d) if f.endswith(".pdb")) if os.path.isdir(d) else []
+    if len(found) == 1:
+        return os.path.join(d, found[0])
+    if not found:
+        raise IOError("no .pdb in %s and none given: pass pdb=<path>" % d)
+    raise ValueError(
+        "%s holds %d structures, so which system these products are for cannot be "
+        "inferred.  Pass pdb=<path> (or set DPCE_PDB), or keep one .pdb in input/.\n"
+        "  candidates: %s" % (d, len(found), ", ".join(found)))
+
+
+def pdb_from_topology(topology, path):
+    """Write a minimal PDB describing a topology, for callers who never had one.
+
+    The export reads exactly two things from a structure: how many atoms there are, and
+    what element each one is.  A topology knows both, and knows them better -- it is what
+    the simulation will actually run.  Writing them out is what lets a caller who only
+    ever had a topology (which is every caller of the stock class) use this engine
+    without being asked for a file they do not have.
+
+    Coordinates are left at the origin.  Nothing downstream reads them, and inventing
+    plausible ones would be worse than obviously-placeholder ones.  The element column is
+    filled from the topology's own elements, which is the part that matters: a PDB whose
+    element column is blank is the reason `read_pdb` once handed the export an empty
+    element name.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("REMARK   generated from an OpenMM Topology; coordinates are placeholders\n")
+        f.write("CRYST1%9.3f%9.3f%9.3f%7.2f%7.2f%7.2f P 1           1\n"
+                % (1.0, 1.0, 1.0, 90.0, 90.0, 90.0))
+        for i, atom in enumerate(topology.atoms(), 1):
+            el = atom.element.symbol if atom.element is not None else atom.name[:1]
+            res = atom.residue
+            f.write("ATOM  %5d %-4s%1s%3s %1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
+                    % (i, atom.name[:4], " ", (res.name or "UNK")[:3],
+                       (res.chain.id or "A")[:1], res.index + 1,
+                       0.0, 0.0, 0.0, 1.00, 0.00, el[:2]))
+        f.write("END\n")
+    return path
+
+
+def _load_adapter(adapter=None, standalone=True):
+    """Load the engine, over the stock plugin or on its own.
+
+    `standalone` uses the library that carries this package's own Force, so the stock
+    plugin -- and with it the whole TensorFlow C++ runtime -- is never loaded.  That is
+    the difference between "the products do not need TensorFlow" and "the machine does
+    not need TensorFlow", and it is why this is the default.
+
+    The non-standalone path needs the stock plugin present and imported first: OpenMM
+    hands out the most recently registered factory for a given kernel name, so the
+    override has to be registered after the thing it overrides.
+    """
+    if _LOADED[0] is not False:
+        if _LOADED[0] != ("standalone" if standalone else "override"):
+            raise RuntimeError("an engine is already loaded into this process (%s); a "
+                               "process loads one, because both register a kernel "
+                               "factory and OpenMM has no way to unregister one"
+                               % _LOADED[0])
+        return
+    from openmm import Platform
+    lib = os.path.abspath(adapter or (STANDALONE_LIB if standalone else ADAPTER_LIB))
+    if not os.path.isfile(lib):
+        raise IOError("the engine is not built: %s\n  run:  bash scripts/build_all.sh"
+                      % lib)
+
+    # Bring torch's CUDA layer up before the engine loads an AOTI package into it.  The
+    # AOTI runner creates its device buffers at load time; if torch has not been brought
+    # up, those buffers are unusable and the first force evaluation fails with an
+    # "invalid resource handle" that names neither torch nor the step that needed it.
+    #
+    # Which call is needed was measured, not assumed:
+    #     torch.cuda.init()                              -> still fails
+    #     torch.cuda.init() + torch.cuda.current_stream() -> works
+    # `init()` alone brings up the device table but not the stream cache, and it is the
+    # stream the AOTI runner reaches for.  A real allocation also works but is not
+    # necessary.  Doing it from C++ inside the engine was also tried: by then OpenMM is
+    # building its Context and the binding does not stick, so it has to happen here,
+    # before the library is loaded.
+    #
+    # The stock-plugin override never hit any of this: TensorFlow had already brought
+    # CUDA up by the time the engine ran.  That is why the standalone path is where the
+    # problem surfaced.
+    # Broad `except`, deliberately.  This is a best-effort convenience, and a torch that
+    # cannot be imported here does not mean the run cannot proceed -- it means it will
+    # fail later, in the engine, with a message about libtorch.  Catching only
+    # ImportError is not enough: a torch whose shared libraries are missing raises
+    # OSError from deep inside its own __init__ (libmkl_intel_lp64.so.3, on the machine
+    # this was written on), and letting that escape turned a would-be warning into a
+    # hard failure of every path including the ones that never touch torch.
+    try:
+        import torch
+        if torch.cuda.is_available():
+            # Select the device FIRST.  The stream that gets materialised is the current
+            # device's, and if that is not the device the Context will run on, the AOTI
+            # buffers end up bound to the wrong one and the first forward fails with
+            # "invalid resource handle" -- which is what a multi-GPU job list hit the
+            # first time it put a job on GPU 1.
+            try:
+                torch.cuda.set_device(int(os.environ.get("DPCE_GPU") or 0))
+            except (TypeError, ValueError):
+                pass
+            torch.cuda.init()
+            torch.cuda.current_stream()
+    except Exception:
+        pass
+
+    if not standalone:
+        import OpenMMDeepmdPlugin                              # noqa: F401
+    Platform.loadPluginLibrary(lib)
+    _LOADED[0] = "standalone" if standalone else "override"
+
+
+class DPCE(object):
+    """One model, ready to run.
+
+    Construction does three things: locate the model, make sure a complete set of
+    products exists for it (building them if not), and load the adapter into OpenMM.
+    The first of those is where the work is -- see `tools/export_products.py` for what
+    "complete" means and why the directory is named the way it is.
+    """
+
+    def __init__(self, model, pdb=None, root=None, force=False, adapter=None,
+                 export=True, no_aoti=False, standalone=True):
+        self.tag, self.model_path = _register_model(model)
+        self.root = root or P.products_root()
+        # A structure is one way to say how big the system is, not the only way: the
+        # topology handed to createSystem() says the same thing, and says it
+        # authoritatively.  So it is optional here and the work is deferred until one of
+        # them arrives -- see _ensure_products.  Requiring it would break the drop-in
+        # case outright, because a script written against the stock class never passes
+        # one: that class reads the atom count out of the model and needs no structure.
+        self.pdb = os.path.abspath(pdb) if pdb else None
+        if self.pdb and not os.path.isfile(self.pdb):
+            raise IOError("no such structure: %s" % self.pdb)
+        self.dir = None
+        self.manifest = None
+        self.reused = None
+        self._chain = None
+
+        self._export_kw = dict(root=self.root, force=force, no_aoti=no_aoti)
+        if export and self.pdb:
+            self._ensure_products(self.pdb)
+        self.standalone = standalone
+        # nm -> model length unit, model force unit -> kJ/mol/nm, model energy unit ->
+        # kJ/mol.  DeePMD's values, and what the stock plugin's own examples pass.  Kept
+        # settable because the stock class takes them from the caller, and a drop-in that
+        # silently ignored a different setting would be worse than one that refuses.
+        self.coeffs = (10.0, 964.8792534459, 96.48792534459)
+        _load_adapter(adapter, standalone)
+
+    def setUnitTransformCoefficients(self, coord, force, energy):
+        """Same name and meaning as the stock class's method."""
+        self.coeffs = (float(coord), float(force), float(energy))
+
+    # -- producing, once we know what size the system is -------------------------------
+
+    def _ensure_products(self, pdb=None):
+        """Build the products if they are not built yet.  Idempotent.
+
+        Called from whichever of the two arrives first -- an explicit structure, or a
+        topology -- because until one of them does, the atom count is unknown and the
+        products cannot even be named.
+        """
+        if self.dir is not None:
+            return self.dir
+        from tools.export_products import export
+        self.dir, self.manifest, self.reused = export(self.tag, pdb=pdb, **self._export_kw)
+        return self.dir
+
+    def _products_for(self, topology):
+        """Products sized for this topology, generating a structure if none was given."""
+        if self.dir is None and not self.pdb:
+            gen = os.path.join(self.root, ".inputs",
+                               "%s.n%d.pdb" % (self.tag, topology.getNumAtoms()))
+            self.pdb = pdb_from_topology(topology, gen)
+        # `pdb` is passed positionally to _ensure_products and must not also be in
+        # _export_kw, which carries the caller's export options.
+        return self._ensure_products(self.pdb)
+
+    # -- derived facts ---------------------------------------------------------------
+
+    @property
+    def natoms(self):
+        return int(self.manifest["natoms"]) if self.manifest else None
+
+    @property
+    def type_map(self):
+        return list(self.manifest["type_map"]) if self.manifest else None
+
+    def files(self):
+        """The names of everything in the products directory."""
+        return sorted(os.listdir(self.dir)) if self.dir else []
+
+    # -- dynamics ---------------------------------------------------------------------
+
+    def model(self):
+        """The stock `DeepPotentialModel`, identical to the one a caller would build.
+
+        Exposed because some callers need it for things this class does not wrap --
+        inspecting the graph, changing the transform coefficients -- and there is no
+        reason to hide it.  The engine does not depend on it; the force computation runs
+        through the adapter either way.
+        """
+        from OpenMMDeepmdPlugin import DeepPotentialModel
+        m = DeepPotentialModel(self.model_path)
+        m.setUnitTransformCoefficients(10.0, 964.8792534459, 96.48792534459)
+        return m
+
+    @staticmethod
+    def structure(path, workdir=None):
+        """Load a structure the way the engine expects it.
+
+        Worth using instead of `PDBFile` directly.  OpenMM keys atoms by name inside a
+        residue and drops the second of any pair that shares one, so an ordinary file
+        whose two hydrogens are both `H` arrives 432 atoms short -- with a warning, no
+        error, and every number afterwards wrong.  This goes through the normalising
+        loader, which renames the collisions (`H`,`H` -> `H1`,`H2`) and then checks the
+        count against the file itself.
+        """
+        from tools.pdb_io import load_pdb
+        pdb, natoms = load_pdb(path, workdir=workdir, quiet=False)
+        return pdb
+
+    def createSystem(self, topology, particleNameLabeler="element"):
+        """A System carrying this engine's force.  Drop-in for the stock method.
+
+        In standalone mode this does the same three things the stock plugin does --
+        one particle per atom with its mass, one type name per particle, then the force
+        -- but the last step is a call into the engine's own library, because the Force
+        is a C++ object with no Python constructor.
+
+        The particle order here is the topology's, which for a water file interleaves
+        types.  That is fine and expected: grouping by type is the engine's business and
+        it happens inside the Force, once.
+        """
+        import ctypes
+        import openmm
+
+        # This is where the system's size becomes known, so it is where the products get
+        # built when the caller never supplied a structure.  A script written against the
+        # stock class calls createSystem and nothing else, and it should not have to
+        # learn a new argument to keep working.
+        self._products_for(topology)
+
+        # The topology has to describe the same system the products were built for.  It
+        # usually does; when it does not, the cause is almost always the caller's PDB
+        # having been read with `PDBFile` directly, which silently drops atoms that share
+        # a name inside a residue.  Left unchecked that surfaces deep in the engine as
+        # "no products for natoms=864" followed by an attempt at a path that never
+        # existed -- an error about the wrong thing entirely.  Checked here, where the
+        # explanation and the remedy fit in one message.
+        got = topology.getNumAtoms()
+        if got != self.natoms:
+            raise ValueError(
+                "the topology has %d atoms but these products are for %d.\n"
+                "  If the structure came from a PDB whose atoms share a name inside a "
+                "residue (two hydrogens both called 'H' is the usual case), OpenMM's "
+                "PDBFile dropped some of them without erroring.\n"
+                "  Load it with dpce.DPCE.structure(path) instead of PDBFile(path), or "
+                "normalise the file once with tools/normalize_pdb.py, then rebuild the "
+                "products for that structure." % (got, self.natoms))
+
+        if not self.standalone:
+            return self.model().createSystem(topology,
+                                             particleNameLabeler=particleNameLabeler)
+
+        sys = openmm.System()
+        names = []
+        for atom in topology.atoms():
+            t = (atom.element.symbol if particleNameLabeler == "element" else atom.name)
+            names.append(t)
+            sys.addParticle(atom.element.mass)
+
+        lib = ctypes.CDLL(STANDALONE_LIB)
+        lib.dpce_attach_force.restype = ctypes.c_int
+        lib.dpce_attach_force.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_char_p, ctypes.c_int]
+        err = ctypes.create_string_buffer(512)
+        rc = lib.dpce_attach_force(
+            ctypes.c_void_p(int(sys.this)),
+            self.model_path.encode("utf-8"),
+            ",".join(names).encode("utf-8"),
+            ",".join(self.type_map).encode("utf-8"),
+            self.coeffs[0], self.coeffs[1], self.coeffs[2],
+            err, len(err))
+        if rc != 0:
+            raise RuntimeError("could not attach the engine's force: %s"
+                               % err.value.decode("utf-8", "replace"))
+        return sys
+
+    # -- analysis ---------------------------------------------------------------------
+
+    def _torch_chain(self):
+        """The descriptor + fitting net, for evaluating configurations without OpenMM.
+
+        Built lazily and kept: it allocates device buffers, so rebuilding it per call
+        would cost more than the evaluation.  Which artifact to load is read from
+        `runtime.json` rather than guessed, so a directory produced by an older export
+        still works.
+        """
+        if self._chain is not None:
+            return self._chain
+        from ir.torch_backend import load_ir_package
+        from ir.torch_chain import TorchChain, engine_dtype
+
+        ir, T = load_ir_package(self.dir)
+        g = ir["geometry"]
+        rt = json.load(open(os.path.join(self.dir, "runtime.json")))
+        fit = rt.get("fitting")
+        fit_path = os.path.join(self.dir, fit) if fit else None
+        if fit_path and not os.path.isfile(fit_path):
+            fit_path = None
+        # CUDA Graph capture is only worth having with an AOTI package to replay; on a
+        # traced artifact it is not permitted at all for some models.
+        graph = bool(fit_path and fit_path.endswith(".pt2"))
+        import numpy as np
+        atypes = np.asarray(
+            np.frombuffer(open(os.path.join(self.dir, "atypes.bin"), "rb").read(),
+                          dtype=np.int32), np.int32).copy()
+        self._chain = TorchChain(
+            os.path.join(self.dir, "se_a.bin"),
+            os.path.join(self.dir, "tensors.bin"),
+            self.natoms, int(g["n_slots"]), int(g["n_channels"]),
+            int(g["axis_neuron"]), ir, T, atypes,
+            use_graph=graph, aoti_path=fit_path if graph else None,
+            dtype=engine_dtype())
+        return self._chain
+
+    def atypes(self, names):
+        """Element names -> the model's type indices, in the order given.
+
+        `['O','H','H',...]` for a water file.  The model's own `type_map` decides the
+        numbering, and a name the model does not know is an error rather than a silent
+        zero -- a wrong type is invisible downstream, a wrong type *map* is not.
+        """
+        from ir.paths import atypes_from_names
+        return atypes_from_names(names, self.type_map)
+
+    def eval(self, coords, box, atypes=None, want_descriptor=False):
+        """Energy, forces and virial for one or more configurations.
+
+        `coords` is (natoms, 3) in Angstrom and `box` is 9 numbers (row-major 3x3) or a
+        (3, 3) array, also in Angstrom -- the same shape of input `DeepPot.eval` takes.
+        A single configuration returns scalars; a stack of them returns one entry each.
+
+        **Atom order.**  The engine's descriptor gathers by type, so it reads atoms in
+        type-grouped order, not in whatever order a structure file lists them.  Two ways
+        to satisfy that:
+
+          * pass `atypes` -- the per-atom types in the SAME order as `coords`, which is
+            what `dp.atypes(names)` produces from a PDB.  The coordinates are then
+            reordered internally and the caller never has to think about it.  This is the
+            form to use for a structure that came from a file.
+          * omit `atypes` -- then `coords` must already be grouped by type, in ascending
+            type order.  That is what a trajectory written by `save_engine_order` (and
+            the arrays `accuracy_vs_stock.py` compares) is in.
+
+        Passing file-ordered coordinates without `atypes` is not detected and not
+        detectable: the neighbour list is still built correctly and the numbers come out
+        plausible.  Hence the emphasis -- it is the one mistake here that will not
+        announce itself.
+
+        With `want_descriptor`, the descriptor matrix the engine computed is returned as
+        a fourth element -- useful for checking a model against a reference, or for
+        reusing an embedding downstream.
+        """
+        import numpy as np
+        if self.dir is None:
+            raise RuntimeError(
+                "eval() needs the products, and which ones depends on the atom count -- "
+                "which only a structure or a topology can say.  Pass pdb=<structure> when "
+                "constructing, or call createSystem(topology) first.")
+        chain = self._torch_chain()
+        c = np.asarray(coords, np.float64)
+
+        if atypes is not None:
+            a = np.asarray(atypes, np.int32)
+            if a.shape[0] != c.shape[-2]:
+                raise ValueError("atypes has %d entries but there are %d atoms"
+                                 % (a.shape[0], c.shape[-2]))
+            order = np.argsort(a, kind="stable")
+            c = np.ascontiguousarray(c[..., order, :])
+            chain.set_types(np.ascontiguousarray(a[order]))
+
+        b = np.asarray(box, np.float64).reshape(-1)
+        if c.ndim == 2:
+            self._check_natoms(c)
+            return self._eval_one(chain, c, b, want_descriptor)
+        bb = np.asarray(box, np.float64).reshape(len(c), -1)
+        return [self._eval_one(chain, f, box, want_descriptor)
+                for f, box in zip(c, bb)]
+
+    def _check_natoms(self, coords):
+        """Refuse a system of the wrong size, loudly.
+
+        The products were built for one atom count and the engine's buffers are sized
+        from it.  Handing over a different count does not raise anywhere below: the
+        descriptor writes what fits, the fitting net reads it, and the caller gets
+        numbers of the right shape and the wrong value.  The count is the one thing
+        that can be checked cheaply, so it is checked.
+        """
+        got = int(coords.shape[0])
+        if got != self.natoms:
+            raise ValueError(
+                "these products are for %d atoms but the coordinates have %d.  The "
+                "product directory is named after the system it was built for, so the "
+                "fix is to export for this one:  DPCE_PDB=<structure> python "
+                "tools/export_products.py %s" % (self.natoms, got, self.tag))
+
+    def _eval_one(self, chain, coords, box9, want_descriptor):
+        import numpy as np
+        e, _ae, F, V = chain.run_host(np.ascontiguousarray(coords, np.float64), box9)
+        out = (float(e), np.asarray(F, np.float64).reshape(-1, 3),
+               np.asarray(V, np.float64).reshape(3, 3))
+        if not want_descriptor:
+            return out
+        D = chain.D
+        d = D.detach().cpu().numpy() if hasattr(D, "detach") else np.asarray(D)
+        return out + (d[:self.natoms].copy(),)
+
+    # -- reporting --------------------------------------------------------------------
+
+    def describe(self):
+        """A few lines saying what this object is holding."""
+        if not self.manifest:
+            return "DPCE(%s): products not built" % self.tag
+        m = self.manifest
+        return ("DPCE(%s)\n"
+                "  model       %s\n"
+                "  products    %s  (%s)\n"
+                "  natoms      %s\n"
+                "  elements    %s\n"
+                "  precision   %s\n"
+                "  engine      %s\n"
+                "  fitting     %s"
+                % (self.tag, self.model_path, self.dir,
+                   "reused" if self.reused else "built", m.get("natoms"),
+                   "-".join(m.get("type_map", [])), m.get("precision"),
+                   m.get("engine_build"),
+                   json.load(open(os.path.join(self.dir, "runtime.json"))).get("fitting")))
+
+    def __repr__(self):
+        return "<DPCE %s n=%s %s>" % (self.tag, self.manifest and self.manifest.get("natoms"),
+                                      self.manifest and self.manifest.get("precision"))
+
+
+def load(model, **kw):
+    """`DPCE(...)` under a shorter name."""
+    return DPCE(model, **kw)
+
+
+class DeepPotentialModel(object):
+    """The stock plugin's class name, backed by this engine.
+
+    Existing scripts construct `DeepPotentialModel`, set the unit coefficients, and call
+    `createSystem`.  This accepts exactly that sequence, so switching a script is one
+    line -- the import -- and not a rewrite:
+
+        # from OpenMMDeepmdPlugin import DeepPotentialModel
+        from dpce import DeepPotentialModel
+
+    `setUnitTransformCoefficients` is honoured rather than swallowed: it sets the same
+    three numbers the engine uses.  A version of this that ignored them would look like
+    a drop-in right up until someone passed something other than the defaults.
+
+    What is NOT implemented is the adaptive DP region (`addParticlesToDPRegion` and
+    friends).  Those raise, by name, instead of quietly doing nothing -- a region that
+    silently stops being a region turns a controlled simulation into an uncontrolled one
+    and says nothing.
+    """
+
+    _UNSUPPORTED = ("addParticlesToDPRegion", "getDPRegionParticles", "setDPRegionParticles",
+                    "getParticleTypes", "isFixedRegion", "getCenterAtoms",
+                    "getRegionRadius", "getAtomNames4DPForces", "addBond")
+
+    def __init__(self, model_file, pdb=None, **kw):
+        self._engine = DPCE(model_file, pdb=pdb, **kw)
+
+    # -- the stock surface ------------------------------------------------------------
+
+    def setUnitTransformCoefficients(self, coord, force, energy):
+        self._engine.setUnitTransformCoefficients(coord, force, energy)
+
+    def getCoordUnitCoefficient(self):
+        return self._engine.coeffs[0]
+
+    def getForceUnitCoefficient(self):
+        return self._engine.coeffs[1]
+
+    def getEnergyUnitCoefficient(self):
+        return self._engine.coeffs[2]
+
+    def createSystem(self, topology, particleNameLabeler="element"):
+        return self._engine.createSystem(topology, particleNameLabeler=particleNameLabeler)
+
+    def getTypes(self):
+        return list(self._engine.type_map)
+
+    # -- everything else --------------------------------------------------------------
+
+    def __getattr__(self, name):
+        if name in DeepPotentialModel._UNSUPPORTED:
+            raise NotImplementedError(
+                "DeepPotentialModel.%s is part of the adaptive DP region, which this "
+                "engine does not implement.  It is refused rather than ignored: a region "
+                "that silently stops being a region changes what the simulation is "
+                "without saying so." % name)
+        raise AttributeError(name)
+
+    def __repr__(self):
+        return "<DeepPotentialModel %s n=%s>" % (self._engine.tag, self._engine.natoms)

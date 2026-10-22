@@ -1,0 +1,95 @@
+#!/bin/bash
+# Regression checks for the two failure classes that the normal tests miss.
+#
+#   bash scripts/check_regression.sh [tag]
+#
+# Neither of these is caught by the accuracy comparison, and that is the point: the
+# accuracy tool evaluates one frame at a time and cannot see a state machine that goes
+# wrong across frames, or a kernel that never finishes.
+#
+#   A. divergent-barrier / livelock
+#      The `fits` flag in kn_nlist decides which of two write paths the block takes, and
+#      one of them returns.  When a type's candidate count crosses its `sel` -- which a
+#      skin of 0.6 does, and so does an ordinary 20 kbar box with no skin -- the wrong
+#      flag is per-thread, the block splits, and the threads that returned never reach
+#      the barrier the rest are waiting on.  Measured symptom: GPU 100% at ~85 W, no
+#      output, forever.
+#
+#      NOTE ON THE TOOL: `compute-sanitizer --tool synccheck` does NOT catch this.  It
+#      reports divergent barriers, but a livelock never reaches the reporting point --
+#      the kernel simply never ends.  So the check that actually has teeth is the TIME
+#      BOUND: run the path that overflows sel, and require it to finish.  synccheck is
+#      run as well, for the general class, but the timeout is what would have failed on
+#      the original bug.
+#
+#   B. module width disagreement
+#      Every handoff between the descriptor, the DAG interpreter and the fitting net is a
+#      void* whose width comes from the build.  The adapter now refuses to start if the
+#      two CUDA modules disagree, so the check is that a deliberately mismatched build is
+#      REJECTED rather than quietly producing wrong numbers.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+. "$ROOT/scripts/env.sh"
+
+TAG=${1:-graph-compress}
+SRC=$ROOT/src
+FAILN=0
+
+# Scratch lives inside the package, not in /tmp: this tree is meant to be
+# droppable anywhere and to leave nothing behind outside itself.
+SCRATCH=$ROOT/results
+mkdir -p "$SCRATCH"
+
+echo "=== A. sel-overflow path must complete (timeout is the check) ==="
+if DPCE_SKIN=0.6 timeout -s KILL 300 python -u "$SRC/tools/perf_se_a.py" "$TAG" 3 \
+        > $SCRATCH/regression_overflow.log 2>&1; then
+    if grep -q TOTAL $SCRATCH/regression_overflow.log; then
+        echo "  PASS  finished; $(grep TOTAL $SCRATCH/regression_overflow.log | tail -1)"
+    else
+        echo "  FAIL  exited 0 but produced no result"; FAILN=$((FAILN+1))
+    fi
+else
+    rc=$?
+    echo "  FAIL  did not finish (rc=$rc) -- 137 means it was killed, i.e. livelocked"
+    FAILN=$((FAILN+1))
+fi
+
+echo
+echo "=== A'. compute-sanitizer synccheck on the same path ==="
+if command -v compute-sanitizer >/dev/null 2>&1; then
+    DPCE_SKIN=0.6 timeout -s KILL 400 compute-sanitizer --tool synccheck \
+        --launch-timeout 240 python -u "$SRC/tools/perf_se_a.py" "$TAG" 2 \
+        > $SCRATCH/regression_synccheck.log 2>&1
+    tail -1 $SCRATCH/regression_synccheck.log
+    if grep -q "ERROR SUMMARY: 0 errors" $SCRATCH/regression_synccheck.log; then
+        echo "  PASS  0 sync errors"
+    else
+        echo "  FAIL  synccheck reported errors"; FAILN=$((FAILN+1))
+    fi
+else
+    echo "  SKIP  compute-sanitizer not on PATH"
+fi
+
+echo
+echo "=== B. the modules must agree on the element width ==="
+python - <<'PY'
+import ctypes, os, sys
+d = os.path.join(os.environ["DPCE_ROOT"], "src", "generic")
+out = {}
+for lib, fn in (("libdpce_se_a.so", "dpce_se_a_elem_size"),
+                ("libdpce_generic.so", "dpce_generic_elem_size")):
+    p = os.path.join(d, lib)
+    if not os.path.exists(p):
+        print("  SKIP  %s not built" % lib); sys.exit(0)
+    L = ctypes.CDLL(p)
+    f = getattr(L, fn); f.restype = ctypes.c_int; f.argtypes = []
+    out[lib] = f()
+print("  descriptor %d bytes, DAG interpreter %d bytes" % tuple(out.values()))
+sys.exit(0 if len(set(out.values())) == 1 else 1)
+PY
+if [ $? -ne 0 ]; then echo "  FAIL  the two modules disagree"; FAILN=$((FAILN+1)); fi
+
+echo
+if [ "$FAILN" -eq 0 ]; then echo "=== all regression checks passed ==="; exit 0
+else echo "=== $FAILN regression check(s) FAILED ==="; exit 1; fi

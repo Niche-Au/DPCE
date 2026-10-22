@@ -1,0 +1,136 @@
+#!/bin/bash
+# Common environment for every script in this package.
+#
+#   . scripts/env.sh
+#
+# Nothing here is an absolute path into this package: the root is found from this
+# file's own location, so the tree can be dropped anywhere.  The two things that must
+# come from outside -- a Python environment and a CUDA toolkit -- have defaults and can
+# be overridden:
+#
+#   DPCE_ENV    conda env with openmm + the OpenMMDeepmdPlugin + deepmd-kit + torch
+#   DPCE_CUDA   CUDA toolkit root (needs bin/nvcc, include/, lib64/stubs)
+#   DPCE_ARCH   compute capability for the CUDA modules (default sm_70, i.e. V100)
+#   DPCE_GPU    which GPU to use (default 0)
+
+DPCE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+export DPCE_ROOT
+
+# The Python environment with openmm + the OpenMMDeepmdPlugin + deepmd-kit + torch.
+# Overridden by DPCE_ENV; otherwise the conda environment that is active, otherwise a
+# sibling env/ inside this package.  No absolute path into any particular machine.
+export DPCE_ENV=${DPCE_ENV:-${CONDA_PREFIX:-$DPCE_ROOT/env/py3ai}}
+export DPCE_CUDA=${DPCE_CUDA:-${CUDA_HOME:-/usr/local/cuda}}
+export DPCE_ARCH=${DPCE_ARCH:-sm_70}
+# Which card to use.  DPCE_GPU wins when the caller sets it.  Otherwise an existing
+# CUDA_VISIBLE_DEVICES is left alone: under a scheduler that variable already names the
+# devices this job owns, and overwriting it with 0 would hand the process a GPU the job
+# was not given.  Only when neither is set do we pick 0.
+if [ -n "${DPCE_GPU:-}" ]; then
+    export CUDA_VISIBLE_DEVICES=$DPCE_GPU
+elif [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    export DPCE_GPU=0
+    export CUDA_VISIBLE_DEVICES=0
+fi
+
+export DPCE_NVCC=${DPCE_NVCC:-$DPCE_CUDA/bin/nvcc}
+export DPCE_CUDA_INC=${DPCE_CUDA_INC:-$DPCE_CUDA/include}
+export DPCE_CUDA_LIB=${DPCE_CUDA_LIB:-$DPCE_CUDA/lib64}
+
+# libcuda.so only exists as a stub in the toolkit, and the conda env ships
+# libcudart.so.12 with no bare .so symlink, so these two directories are both needed
+# and are not interchangeable.
+export DPCE_CUDA_STUBS=${DPCE_CUDA_STUBS:-$DPCE_CUDA/lib64/stubs}
+
+export LD_LIBRARY_PATH=$DPCE_ENV/lib:$DPCE_CUDA_LIB:$DPCE_ROOT/src/generic:$DPCE_ROOT/src/torch_shim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+
+# --- deepmd's own dependency, and the reason this is a separate function ------------
+#
+# `import deepmd` dlopen()s libcusparse/libcusolver/libcurand/libnvToolsExt out of the
+# pip `nvidia-*` wheels.  They are not on the default loader path, and without them
+# deepmd fails at import (or, worse, TensorFlow registers no GPU device and everything
+# silently runs on the CPU -- 45x slower, exit code still 0).
+#
+# They cannot simply be added to LD_LIBRARY_PATH above: torch breaks under that path
+# (`libc10_cuda.so: undefined symbol: cudaGetDriverEntryPointByVersion`).  So the two
+# interpreters cannot share one environment, and anything that imports `deepmd` in
+# Python calls this first.
+dpce_add_nvidia_libs() {
+    local dirs
+    dirs=$(ls -d "$DPCE_ENV"/lib/python*/site-packages/nvidia/*/lib 2>/dev/null | tr '\n' ':')
+    if [ -n "$dirs" ]; then
+        export LD_LIBRARY_PATH="$dirs$LD_LIBRARY_PATH"
+    fi
+}
+
+# `dp` (the DeePMD command line) and `python` out of the chosen environment.
+export PATH=$DPCE_ENV/bin:$PATH
+
+# `dp` is needed for exactly one thing: compressing a model that arrives uncompressed.
+# It lives in whichever environment carries deepmd-kit -- which is often NOT this one.
+# (On the A100 the engine's environment has the OpenMM plugin and no deepmd at all, so
+# auto-compression refused until the user found `dp` themselves and put it on PATH.)
+#
+# Nothing here is a machine-specific path; the candidates are the layouts these tools
+# actually use, checked in order, and DPCE_DP overrides all of it.  Finding nothing is
+# fine -- everything except compressing an uncompressed model works without `dp`, and
+# the export says so plainly when it needs one.
+# Bare globs, not `ls -d ...` inside a command substitution: an unmatched glob passed
+# through `ls` yields an empty word, which the loop then has to defend against, whereas an
+# unmatched glob used directly stays literal and simply fails the -x test.  HOME is
+# defaulted because a non-interactive shell does not always have it.
+dpce_find_dp() {
+    if command -v dp >/dev/null 2>&1; then
+        export DPCE_DP=$(command -v dp)
+        return 0
+    fi
+    local home=${HOME:-/root}
+    local c
+    # ${DPCE_DP:-} rather than $DPCE_DP: this file runs under `set -u` and the whole
+    # point of the loop is that the variable may not be set yet.
+    for c in "${DPCE_DP:-}" \
+             "$DPCE_ENV/bin/dp" \
+             "$home"/deepmd*/bin/dp \
+             "$home"/miniforge3/envs/*/bin/dp \
+             "$home"/*/envs/*/bin/dp \
+             "$home"/*/bin/dp \
+             /opt/deepmd*/bin/dp ; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            export DPCE_DP=$c
+            export PATH=$(dirname "$c"):$PATH
+            return 0
+        fi
+    done
+    return 1
+}
+# Silent either way: it is a convenience, and the one step that needs `dp` says so
+# plainly when it is missing.
+dpce_find_dp || true
+
+# `import dpce` should work in any script without the caller writing sys.path, which is
+# one less line for them to carry and one less thing to get wrong.
+export PYTHONPATH=$DPCE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}
+
+# Fail here rather than three steps later with `python: command not found`.
+if [ ! -x "$DPCE_ENV/bin/python" ]; then
+    echo "DPCE_ENV does not look like a Python environment: $DPCE_ENV" >&2
+    echo "  (no $DPCE_ENV/bin/python)" >&2
+    echo "  set it, e.g.  export DPCE_ENV=/path/to/conda/env" >&2
+    return 1 2>/dev/null || exit 1
+fi
+
+# Which engine a run used is printed at startup by the adapter, on the `[dpce-ir] path=`
+# line.  `path=v1.4` and `path=torch` are different engines and their numbers are not
+# interchangeable; a run whose log has no such line did not load this adapter at all.
+dpce_check_gpu() {
+    python - <<'PY'
+import sys
+try:
+    import tensorflow as tf
+except Exception as ex:
+    print("tensorflow import failed: %s" % ex)
+    sys.exit(0)
+devs = [d.name for d in tf.config.list_physical_devices("GPU")]
+print("TF GPU devices:", devs if devs else "NONE -- this run would be on the CPU")
+PY
+}
