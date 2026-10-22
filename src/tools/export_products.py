@@ -94,13 +94,24 @@ def ensure_compressed(tag, model_path, log=LOG):
         log.info("  reusing %s", out)
         return out
     os.makedirs(out_dir, exist_ok=True)
-    dp = shutil.which("dp")
-    if dp is None:
+    # DPCE_DP first, `which` second.
+    #
+    # env.sh records where `dp` was found and deliberately does NOT put its directory on
+    # PATH -- `dp` usually lives in a different conda environment, and adding that
+    # environment's bin/ ahead of this one shadows this one's `python`.  So the recorded
+    # absolute path is the interface, and a caller who never sourced env.sh still works
+    # through the fallback.
+    dp = os.environ.get("DPCE_DP")
+    if not (dp and os.path.isfile(dp)):
+        dp = shutil.which("dp")
+    if not dp:
         raise RuntimeError(
-            "this model is not `dp compress`ed and no `dp` was found on PATH.  "
+            "this model is not `dp compress`ed and no `dp` could be found.  "
             "Compression is a DeePMD-kit tool; either install deepmd-kit on this "
             "machine, or compress elsewhere:\n"
-            "    dp compress -i %s -o %s" % (model_path, out))
+            "    dp compress -i %s -o %s\n"
+            "  (sourcing scripts/env.sh records one under DPCE_DP when it can find it)"
+            % (model_path, out))
     _run([dp, "compress", "-i", model_path, "-o", out], dict(os.environ),
          os.path.dirname(model_path), "compress")
     if not os.path.isfile(out):

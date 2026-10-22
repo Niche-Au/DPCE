@@ -75,20 +75,31 @@ export PATH=$DPCE_ENV/bin:$PATH
 # actually use, checked in order, and DPCE_DP overrides all of it.  Finding nothing is
 # fine -- everything except compressing an uncompressed model works without `dp`, and
 # the export says so plainly when it needs one.
+#
+# ★ IT RECORDS THE PATH AND LEAVES PATH ALONE.
+#
+# An earlier version prepended the directory `dp` was found in, so that the tools that
+# look `dp` up by name would find it.  That is wrong, and wrong in the worst way: `dp`
+# normally lives in a *different* conda environment from this one, so prepending
+# `<deepmd env>/bin` puts that environment's `python` ahead of this environment's --
+# and every subsequent `import openmm` fails, in a shell where the engine is otherwise
+# set up correctly.  Nothing about the failure points at env.sh.
+#
+# `dp` is needed for exactly one thing, the compression step, and that step is Python:
+# export_products.py reads DPCE_DP first and only falls back to `which dp`.  So the
+# absolute path is the whole interface and PATH never has to be touched.
+#
 # Bare globs, not `ls -d ...` inside a command substitution: an unmatched glob passed
 # through `ls` yields an empty word, which the loop then has to defend against, whereas an
 # unmatched glob used directly stays literal and simply fails the -x test.  HOME is
 # defaulted because a non-interactive shell does not always have it.
 dpce_find_dp() {
-    if command -v dp >/dev/null 2>&1; then
-        export DPCE_DP=$(command -v dp)
-        return 0
-    fi
     local home=${HOME:-/root}
     local c
     # ${DPCE_DP:-} rather than $DPCE_DP: this file runs under `set -u` and the whole
     # point of the loop is that the variable may not be set yet.
     for c in "${DPCE_DP:-}" \
+             "$(command -v dp 2>/dev/null)" \
              "$DPCE_ENV/bin/dp" \
              "$home"/deepmd*/bin/dp \
              "$home"/miniforge3/envs/*/bin/dp \
@@ -97,7 +108,6 @@ dpce_find_dp() {
              /opt/deepmd*/bin/dp ; do
         if [ -n "$c" ] && [ -x "$c" ]; then
             export DPCE_DP=$c
-            export PATH=$(dirname "$c"):$PATH
             return 0
         fi
     done
