@@ -25,7 +25,7 @@ TRAJ=${2:-$DPCE_ROOT/results/traj.npz}
 # Which structure the products are looked up by.  The trajectory supplies the
 # coordinates; this supplies the atom count and the elements, and it is what the plan
 # and the fitting net were built for -- the same explicit default the runners use.
-export DPCE_PDB=${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}
+export DPCE_PDB=$(dpce_abspath "${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}")
 [ -f "$DPCE_PDB" ] || { echo "no such structure: $DPCE_PDB" >&2; exit 2; }
 [ -f "$TRAJ" ] || { echo "no trajectory: $TRAJ  (make one: scripts/gen_traj.sh <tag>)" >&2; exit 2; }
 

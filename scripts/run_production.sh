@@ -1,7 +1,11 @@
 #!/bin/bash
 # A real production MD run on this engine.
 #
-#   bash scripts/run_production.sh <tag> [ps] [engine]
+#   bash scripts/run_production.sh <tag> [ps]
+#
+# Two arguments, and the third is refused rather than ignored.  Which fitting net runs
+# is recorded in the products' runtime.json; naming one on the command line was how a
+# run could measure a different engine than the one the export produced.
 #
 #   tag      a model that has been exported (models/<tag>.pb, products/<tag>/n.../)
 #   ps       production length in picoseconds.  Omit it in cooling mode -- the length
@@ -47,7 +51,7 @@ if [ -n "${2:-}" ]; then export PS=$2; fi
 export DPCE_TAG=$TAG
 export DPCE_GRAPH=$DPCE_ROOT/models/$TAG.pb
 [ -f "$DPCE_GRAPH" ] || { echo "no such model: $DPCE_GRAPH" >&2; exit 2; }
-export DPCE_PDB=${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}
+export DPCE_PDB=$(dpce_abspath "${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}")
 [ -f "$DPCE_PDB" ] || { echo "no such structure: $DPCE_PDB" >&2; exit 2; }
 
 export DPCE_ADAPTER=$DPCE_ROOT/src/adapters/openmm_ir/libOpenMMDpceIrCUDA.so

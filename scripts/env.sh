@@ -147,6 +147,21 @@ dpce_find_dp() {
 # plainly when it is missing.
 dpce_find_dp || true
 
+
+# Make a user-supplied path absolute, against the directory they typed it in.
+#
+# The runner scripts `cd "$DPCE_ROOT/src"` before starting python, so a relative
+# DPCE_PDB stops meaning what the caller wrote the moment that happens -- and because
+# the built-in default is already absolute, the mistake only ever shows up on the one
+# input that came from outside.  Observed as `FileNotFoundError: 'input/ice_II.pdb'`
+# from a command that had just been told, correctly, to use that file.
+dpce_abspath() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *)  printf '%s/%s' "$PWD" "$1" ;;
+    esac
+}
+
 # `import dpce` should work in any script without the caller writing sys.path, which is
 # one less line for them to carry and one less thing to get wrong.
 export PYTHONPATH=$DPCE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}

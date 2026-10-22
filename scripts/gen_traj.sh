@@ -20,7 +20,7 @@ export DPCE_GRAPH=$DPCE_ROOT/models/$TAG.pb
 [ -f "$DPCE_GRAPH" ] || { echo "no such model: $DPCE_GRAPH" >&2; exit 2; }
 # One explicit, overridable, checked default structure -- the same rule as
 # run_production.sh, run_md.sh and profile.sh.  `pdb_path()` here meant sort order.
-export DPCE_PDB=${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}
+export DPCE_PDB=$(dpce_abspath "${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}")
 [ -f "$DPCE_PDB" ] || { echo "no such structure: $DPCE_PDB" >&2; exit 2; }
 export OUT EQ=${EQ:-2000} STEPS=${STEPS:-50000} EVERY=${EVERY:-100}
 

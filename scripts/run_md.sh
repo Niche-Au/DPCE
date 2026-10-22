@@ -28,7 +28,7 @@ export DPCE_GRAPH=$DPCE_ROOT/models/$TAG.pb
 # be read here, takes the first .pdb in input/ by sort order -- fine when there is one,
 # silently wrong when there are several, and the shipped package holds two.  One
 # explicit default, overridable, checked.
-export DPCE_PDB=${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}
+export DPCE_PDB=$(dpce_abspath "${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}")
 [ -f "$DPCE_PDB" ] || { echo "no such structure: $DPCE_PDB" >&2; exit 2; }
 
 export DPCE_ADAPTER=$DPCE_ROOT/src/adapters/openmm_ir/libOpenMMDpceIrCUDA.so

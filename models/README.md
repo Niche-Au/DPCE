@@ -7,12 +7,18 @@ models/graph-compress.pb                 ->  tag  graph-compress
 models/model_with_residual_compress.pb   ->  tag  model_with_residual_compress
 ```
 
-每个模型要先导出一次，之后随便跑：
+每个模型要先导出一次，之后随便跑。**从包根目录**：
 
 ```bash
-bash scripts/export_model.sh graph-compress
-bash scripts/run_md.sh graph-compress
+python src/tools/export_products.py graph-compress --pdb input/mix.pdb
+bash scripts/run_production.sh graph-compress 200
 ```
+
+> 这里以前写的是 `scripts/export_model.sh` + `scripts/run_md.sh`。`export_model.sh`
+> 是**旧布局**的导出器（写 `results/plan`、`results/perf`），而且它没有 `--pdb`，
+> 在包里自带两个结构的树里**开箱就失败**——`docs/01`、`docs/02` 都在说别用它。
+> `run_md.sh` 本身没问题，它是**计时台**（ABAB 对比原版），要的是"导出过一次"，
+> 跑生产用 `run_production.sh`。
 
 ## 包里带的两个权重
 

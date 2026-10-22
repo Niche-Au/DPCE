@@ -22,7 +22,7 @@ ITERS=${2:-150}
 # it.  Until this was set, this script only worked against trees exported by the older
 # `export_model.sh`; a tree exported with `export_products.py` died in
 # `cannot open results/plan/<tag>/se_a.bin`.
-export DPCE_PDB=${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}
+export DPCE_PDB=$(dpce_abspath "${DPCE_PDB:-$DPCE_ROOT/input/mix.pdb}")
 [ -f "$DPCE_PDB" ] || { echo "no such structure: $DPCE_PDB" >&2; exit 2; }
 
 cd "$DPCE_ROOT/src"

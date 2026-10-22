@@ -173,6 +173,23 @@ def _load_adapter(adapter=None, standalone=True):
     except Exception:
         pass
 
+    # Tell the adapter where the products are, in the one case where it cannot work that
+    # out for itself.
+    #
+    # The adapter looks beside the model -- `dir_of(graph)/../products` -- while the
+    # Python side writes to `<package>/products`.  Those are the same directory exactly
+    # when the model sits in `<package>/models/`, which is the usual case and the only
+    # one that had ever been exercised.  A model anywhere else produced
+    # "no products directory <somewhere>/../products", naming a directory that was never
+    # going to exist, at the moment a Context was created -- while the products sat
+    # correctly built in the package, having just been exported there.
+    #
+    # Setting this makes the two agree for every model path, which is what lets "the
+    # file can live anywhere" be true rather than nearly true.  Only when the caller has
+    # not set it: an explicit DPCE_PRODUCTS is a relocation, and it outranks this.
+    if not os.environ.get("DPCE_PRODUCTS"):
+        os.environ["DPCE_PRODUCTS"] = P.products_root()
+
     if not standalone:
         import OpenMMDeepmdPlugin                              # noqa: F401
     Platform.loadPluginLibrary(lib)
