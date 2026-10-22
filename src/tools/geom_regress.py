@@ -27,7 +27,7 @@ import numpy as np
 
 _SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _SRC)
-from ir.paths import se_a_bin, plan_dir                       # noqa: E402
+from ir.paths import read_plan_dir, se_a_bin                  # noqa: E402
 
 LIB = os.path.join(_SRC, "generic", "libdpce_se_a.so")
 TAG = "graph-compress"
@@ -77,7 +77,7 @@ class Eng(object):
         L.dpce_se_a_dnlist.restype = VP
         L.dpce_se_a_dnlist.argtypes = [VP]
         h = L.dpce_se_a_create(se_a_bin(TAG).encode(),
-                               os.path.join(plan_dir(TAG), "tensors.bin").encode(), NAT)
+                               os.path.join(read_plan_dir(TAG), "tensors.bin").encode(), NAT)
         if not h:
             raise RuntimeError(L.dpce_se_a_error())
         self.h = h

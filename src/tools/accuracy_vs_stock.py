@@ -29,8 +29,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ir.paths import (GRAPHS, MIX_PDB, ROOT, atypes_from_names,  # noqa: E402
-                     aoti_path, graph, package, se_a_bin)
+from ir.paths import (GRAPHS, ROOT, atypes_from_names,         # noqa: E402
+                     aoti_path, graph, package, resolve_structure, se_a_bin)
 from ir.torch_backend import load_ir_package                   # noqa: E402
 from ir.torch_chain import TorchChain, engine_dtype            # noqa: E402
 from tools.perf_round import read_pdb                          # noqa: E402
@@ -134,7 +134,7 @@ def main():
         print("missing trajectory: %s" % traj)
         return 2
 
-    _c, _b, names = read_pdb(MIX_PDB)
+    _c, _b, names = read_pdb(resolve_structure())
     natoms = len(names)
     _ir, _T = load_ir_package(package(tag))
     atypes = atypes_from_names(names, _ir["model"]["type_map"])

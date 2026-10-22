@@ -290,11 +290,37 @@ string resolve_plan_dir(const string& graph_file, int natoms, string* why_out = 
 
 }  // namespace
 
+// How many Contexts in this process are currently holding this engine.
+//
+// One is the supported number, and it is not a stylistic preference: the descriptor
+// handle, the plan's slot buffers and the fitting-net container are created once per
+// device at process scope and reused.  A second Context with a different system
+// re-enters them with the first one's sizes.  Measured, with the leak below fixed so it
+// is the real thing being observed: two systems in one process -- 2592 then 1296 --
+// ends in `CUDA_ERROR_ILLEGAL_ADDRESS` and a terminate(), not an exception.
+//
+// Both `用户操作手册` §6 and `docs/05` §3.6 tell the reader this is unsupported.  What
+// was missing was the refusal; without it the second Context crashed the process, and
+// before that it silently ran on the first system's fitted net.
+int g_live_contexts = 0;
+
 class CudaCalcDpceForceKernel : public KernelBase {
 public:
     CudaCalcDpceForceKernel(std::string name, const OpenMM::Platform& platform,
                             OpenMM::CudaContext& cu)
-        : KernelBase(name, platform), cu(cu), alive_(new int(1)) {}
+        : KernelBase(name, platform), cu(cu), alive_(new int(1)) {
+        if (g_live_contexts)
+            throw OpenMMException(
+                "DpceIrForce: this process already holds an OpenMM Context running this "
+                "engine.  The engine creates its device state once per process and reuses "
+                "it, so a second Context would be handed the first system's buffers -- and "
+                "the failure that follows is an illegal memory access, not a wrong number "
+                "you could notice.\n"
+                "  Run one system per process.  `dpce.run_many` does exactly that for a "
+                "list of jobs, and one python process per system does it for two.");
+        ++g_live_contexts;
+        live_ = true;
+    }
     ~CudaCalcDpceForceKernel() override;
     void initialize(const System& system, const ForceType& force) override;
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override;
@@ -323,6 +349,7 @@ private:
 
     vector<int> orig_host_;               // engine atom -> original particle
     shared_ptr<int> alive_;               // guards the reorder listener against a dangling kernel
+    bool live_ = false;                   // counted in g_live_contexts; see its comment
 
     int *d_perm_ = nullptr, *d_orig_ = nullptr, *d_atom_index_inv_ = nullptr;
     double *d_pos_ = nullptr;
@@ -385,6 +412,7 @@ void CudaCalcDpceForceKernel::refreshAtomMaps() {
 }
 
 CudaCalcDpceForceKernel::~CudaCalcDpceForceKernel() {
+    if (live_) --g_live_contexts;
     *alive_ = 0;
     cu.setAsCurrent();
 #ifndef DPCE_NO_V14_FASTPATH
@@ -637,8 +665,18 @@ void CudaCalcDpceForceKernel::initialize(const System& system, const ForceType& 
     // path they pass to DeepPotentialModel, and everything else is recorded beside it.
     // A relative "fitting" path is resolved against the plan directory, so the package
     // can be moved without editing anything.
-    static std::string torch_from_meta;
-    if (!getenv("DPCE_TORCH")) {
+    // A local, and deliberately not pushed back into the environment.
+    //
+    // It used to be a function-local `static` that the block below then `setenv`'d.  That
+    // made the first Context built in a process decide for every later one: the second
+    // system found DPCE_TORCH already set by the first, skipped reading its own
+    // runtime.json entirely, and was handed the first system's fitting net.  An artifact
+    // is compiled for exactly one atom count, so the gate further down caught it -- that
+    // gate is the only reason this showed up as a confusing error rather than as
+    // plausible wrong forces.
+    std::string torch_from_meta;
+    const char* env_torch = getenv("DPCE_TORCH");
+    if (!(env_torch && env_torch[0])) {
         FILE* f = fopen((dir + "/runtime.json").c_str(), "rb");
         if (f) {
             std::string js;
@@ -674,15 +712,15 @@ void CudaCalcDpceForceKernel::initialize(const System& system, const ForceType& 
                 }
             }
         }
-        if (!torch_from_meta.empty()) {
-            setenv("DPCE_TORCH", torch_from_meta.c_str(), 1);
-            if (getenv("DPCE_TRACE_BACKEND"))
-                fprintf(stderr, "[dpce-ir] fitting net from runtime.json: %s\n",
-                        torch_from_meta.c_str());
-        }
+        if (!torch_from_meta.empty() && getenv("DPCE_TRACE_BACKEND"))
+            fprintf(stderr, "[dpce-ir] fitting net from runtime.json: %s\n",
+                    torch_from_meta.c_str());
+    } else {
+        torch_from_meta = env_torch;
     }
 
-    if (const char* tp = getenv("DPCE_TORCH")) {
+    if (!torch_from_meta.empty()) {
+        const char* tp = torch_from_meta.c_str();
         // The fitting-net artifact is traced/compiled for ONE atom count: AOTInductor and
         // torch.export bake the tensor shapes in at export time.  Handing it a different
         // count does not raise -- the graph runs on whatever it is given and returns a
@@ -717,10 +755,15 @@ void CudaCalcDpceForceKernel::initialize(const System& system, const ForceType& 
             if (!f)
                 throw OpenMMException(
                     "DpceIrForce: " + mp + " is missing, so the fitting-net artifact "
-                    "cannot be checked against this system's atom count. Re-run "
-                    "tools/export_aoti.py (or export_torchscript.py) for this structure; "
-                    "an artifact compiled for a different atom count returns wrong "
-                    "numbers without erroring.");
+                    "cannot be checked against this system's atom count.  An artifact "
+                    "compiled for a different atom count returns wrong numbers without "
+                    "erroring, so this refuses rather than guesses.\n"
+                    "  The artifact in use is " + string(tp) + "\n"
+                    "  If DPCE_TORCH is set in the environment, this is where it came "
+                    "from -- unset it and the export's own record (runtime.json, beside "
+                    "the plan) is used instead.  Otherwise this artifact predates the "
+                    "check and should be rebuilt:  python src/tools/export_products.py "
+                    "<model> --pdb <structure>");
             std::string js;
             char buf[4096];
             size_t got;
@@ -735,8 +778,14 @@ void CudaCalcDpceForceKernel::initialize(const System& system, const ForceType& 
                     "DpceIrForce: the fitting-net artifact was compiled for " +
                     to_string(want) + " atoms but this system has " + to_string(natoms_) +
                     ". AOTInductor bakes the shapes in, so it would return wrong forces "
-                    "without erroring. Re-run tools/export_aoti.py with DPCE_PDB set to "
-                    "this structure.");
+                    "without erroring.\n"
+                    "  The artifact in use is " + string(tp) + "\n"
+                    "  Re-exporting is usually NOT the fix.  If DPCE_TORCH is set in the "
+                    "environment, it is overriding the record the export wrote, and the "
+                    "products for this structure are probably already there -- unset "
+                    "DPCE_TORCH.  Only if there are no products for this atom count is a "
+                    "rebuild what is wanted:  python src/tools/export_products.py <model> "
+                    "--pdb <structure>");
         }
         // OpenMM's context is made current here before torch touches the device.  This
         // is hygiene rather than the fix for the AOTI "invalid resource handle" failure

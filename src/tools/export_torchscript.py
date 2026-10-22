@@ -25,8 +25,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ir.paths import (atypes_from_names,                     # noqa: E402
-                     package, resolve_structure, torchscript_path)
+from ir.paths import (atypes_from_names, legacy_torchscript_path,   # noqa: E402
+                     package, resolve_structure)
 from ir.torch_backend import TorchEnergyDAG, load_ir_package   # noqa: E402
 from tools.perf_round import read_pdb, engine_order            # noqa: E402
 
@@ -57,7 +57,7 @@ def main():
     # what carries that fact to the runtime.
     dt = torch.float32 if (os.environ.get("DPCE_AOTI_DTYPE") or os.environ.get("DPCE_FP", "double")) in ("float32", "float") \
         else torch.float64
-    out = sys.argv[2] if len(sys.argv) > 2 else torchscript_path(tag, dt)
+    out = sys.argv[2] if len(sys.argv) > 2 else legacy_torchscript_path(tag, dt)
 
     coords, box3, names = read_pdb(resolve_structure())
     natoms = len(names)

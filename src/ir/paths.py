@@ -181,11 +181,111 @@ def tensors(tag):
 
 
 def plan_dir(tag):
+    """The legacy plan directory -- also where an export WRITES when it was not told
+    otherwise (`export_plan.py`, `write_runtime_json.py`).  Readers want
+    `read_plan_dir`, which finds the standard-named products directory first."""
     return os.path.join(PLAN_DIR, tag)
 
 
+def structure_natoms():
+    """How many atoms the structure in hand has -- the number the products are named by.
+
+    Counts ATOM/HETATM records, which is what the export counts too.  OpenMM's PDBFile
+    would give a different answer on a file with duplicate atom names inside a residue:
+    it drops the duplicates with a warning (`ice_II.pdb` reads as 864 that way, against
+    its real 1296), and it is exactly that difference that makes the name the products
+    carry disagree with the system that will run them.
+    """
+    path = resolve_structure()
+    n = 0
+    with open(path) as f:
+        for line in f:
+            if line[:6] in ("ATOM  ", "HETATM"):
+                n += 1
+    if not n:
+        raise ValueError("no ATOM/HETATM records in %s" % path)
+    return n
+
+
+def products_dir(tag, natoms=None):
+    """The standard-named products directory to read for `tag`, or None if there is none.
+
+    Products are named by what they were built for, so one tag can have several:
+    `n2592_O-H_f32` and `n1296_O-H_f32` are both `graph-compress`.  `natoms` picks one;
+    without it the structure in hand does.  If that still leaves more than one -- same
+    atom count, different elements -- this raises and lists them rather than choosing,
+    which is the rule everywhere else in this package and for the same reason: a guess
+    here produces plausible forces for the wrong system.
+
+    None, not an error, when there is no products directory at all.  That is the legacy
+    layout; it is not a mistake, and callers fall back to it.
+    """
+    from . import products as P          # lazy: products imports this module
+    root = os.path.join(P.products_root(), P.sanitize(tag))
+    if not os.path.isdir(root):
+        return None
+    if natoms is None:
+        natoms = structure_natoms()
+    prec = P.engine_precision()
+    prefix, suffix = "n%d_" % int(natoms), "_" + prec
+    found = [os.path.join(root, d) for d in sorted(os.listdir(root))
+             if d.startswith(prefix) and d.endswith(suffix)
+             and os.path.isdir(os.path.join(root, d))]
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        return None
+    raise ValueError(
+        "%s holds %d product directories for natoms=%d precision=%s, so the atom count "
+        "alone does not say which one is meant.\n  candidates: %s"
+        % (root, len(found), int(natoms), prec,
+           ", ".join(os.path.basename(f) for f in found)))
+
+
+def _relocated():
+    """True when the export driver has pointed the directories somewhere explicit.
+
+    It matters for more than consistency with the adapter: the driver points these at
+    its *staging* directory, and resolving to products/ there would read -- and then
+    write -- the very directory being replaced.
+    """
+    return bool(os.environ.get("DPCE_PLAN_DIR") or os.environ.get("DPCE_PERF_DIR"))
+
+
+def read_plan_dir(tag):
+    """Where the plan is READ from: an explicit relocation, else the products directory,
+    else the legacy `results/plan/<tag>`.  Same precedence as the adapter, which is the
+    authority -- it is what actually loads the files."""
+    if _relocated():
+        return os.path.join(PLAN_DIR, tag)
+    return products_dir(tag) or os.path.join(PLAN_DIR, tag)
+
+
+def read_artifact_dir(tag):
+    """Where the fitting net is READ from (same precedence as `read_plan_dir`)."""
+    if _relocated():
+        return PERF_DIR
+    return products_dir(tag) or PERF_DIR
+
+
+def _aoti_name(tag, dtype):
+    if dtype is not None:
+        import torch
+        if getattr(dtype, "itemsize", 8) == 4:
+            return "aoti_%s_f32.pt2" % tag
+    return "aoti_%s.pt2" % tag
+
+
+def _torchscript_name(tag, dtype):
+    if dtype is not None:
+        import torch
+        if getattr(dtype, "itemsize", 8) == 4:
+            return "torch_%s_f32.pt" % tag
+    return "torch_%s.pt" % tag
+
+
 def aoti_path(tag, dtype=None):
-    """The AOTInductor artifact for `tag`.
+    """The AOTInductor artifact for `tag`, as a READER should look for it.
 
     An AOTI package bakes its weights in at compile time, so it is a per-dtype artifact:
     an fp32 engine cannot run an fp64 fitting net.  The default name is the historical
@@ -196,28 +296,33 @@ def aoti_path(tag, dtype=None):
     `dtype` is a torch dtype, or None for the default.  Nothing here reads the
     environment: the caller finds out which engine it has from the shared library itself
     (`dpce_se_a_elem_size`), and this function turns that fact into a filename.
+
+    The directory is resolved, the filename is not.  An export must use
+    `legacy_aoti_path` instead -- it writes, and the resolution above is about reading.
     """
-    if dtype is None:
-        return os.path.join(PERF_DIR, "aoti_%s.pt2" % tag)
-    import torch
-    if getattr(dtype, "itemsize", 8) == 4:
-        return os.path.join(PERF_DIR, "aoti_%s_f32.pt2" % tag)
-    return os.path.join(PERF_DIR, "aoti_%s.pt2" % tag)
+    return os.path.join(read_artifact_dir(tag), _aoti_name(tag, dtype))
 
 
 def torchscript_path(tag, dtype=None):
-    """The TorchScript artifact, named by dtype for the same reason aoti_path is."""
-    if dtype is not None:
-        import torch
-        if getattr(dtype, "itemsize", 8) == 4:
-            return os.path.join(PERF_DIR, "torch_%s_f32.pt" % tag)
-    return os.path.join(PERF_DIR, "torch_%s.pt" % tag)
+    """The TorchScript artifact, named by dtype for the same reason `aoti_path` is, and
+    read from the same resolved directory."""
+    return os.path.join(read_artifact_dir(tag), _torchscript_name(tag, dtype))
+
+
+def legacy_aoti_path(tag, dtype=None):
+    """Where an EXPORT writes the AOTInductor artifact: the directory it was pointed at
+    (`DPCE_PERF_DIR`, set by the export driver) or the legacy `results/perf`."""
+    return os.path.join(PERF_DIR, _aoti_name(tag, dtype))
+
+
+def legacy_torchscript_path(tag, dtype=None):
+    return os.path.join(PERF_DIR, _torchscript_name(tag, dtype))
 
 
 def se_a_bin(tag):
     """The descriptor parameter block.  Written by export_plan into the plan directory,
     which is also what the OpenMM adapter loads -- one file, one place."""
-    return os.path.join(plan_dir(tag), "se_a.bin")
+    return os.path.join(read_plan_dir(tag), "se_a.bin")
 
 
 def atypes_from_names(names, type_map):

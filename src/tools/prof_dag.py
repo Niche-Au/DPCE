@@ -15,7 +15,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ir.paths import MIX_PDB, package, se_a_bin, aoti_path     # noqa: E402
+from ir.paths import (aoti_path, package, resolve_structure,   # noqa: E402
+                      se_a_bin)
 from ir.schema import load_package                              # noqa: E402
 from ir.torch_chain import TorchChain, engine_dtype             # noqa: E402
 from tools.perf_round import read_pdb, engine_order             # noqa: E402
@@ -27,7 +28,7 @@ def main():
     tag = sys.argv[1] if len(sys.argv) > 1 else "graph-compress"
     iters = int(sys.argv[2]) if len(sys.argv) > 2 else 50
 
-    coords, _box3, names = read_pdb(MIX_PDB)
+    coords, _box3, names = read_pdb(resolve_structure())
     natoms = len(names)
     atypes = np.asarray([["O", "H"].index(n) for n in names], np.int32)
     coords, atypes = engine_order(coords, atypes)

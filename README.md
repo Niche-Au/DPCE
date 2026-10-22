@@ -117,8 +117,10 @@ python src/tools/export_products.py graph-compress --pdb input/mix.pdb
 bash scripts/run_production.sh graph-compress 200
 ```
 
-**其实第 2 步可以不做** —— `import dpce; dpce.DPCE("models/graph-compress.pb", pdb=...)`
-会自己判断产物在不在、不在就导出。上面写出来是为了让流程看得见。
+**第 2 步可以省 —— 但只限 Python API 那条路。**
+`import dpce; dpce.DPCE("models/graph-compress.pb", pdb=...)` 会自己判断产物在不在、
+不在就导出；`scripts/run_production.sh` **不会**，它只负责跑，产物不在就报
+`no products for natoms=...`（报错下一行给了该敲的命令）。上面写出来是为了让流程看得见。
 
 换自己的模型：把 `.pb` 丢进 `models/`，再走第 2、3 步。
 **没压过的也行**，导出那步会自动跑 `dp compress`

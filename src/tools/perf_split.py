@@ -26,7 +26,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ir.paths import MIX_PDB, aoti_path, package, se_a_bin       # noqa: E402
+from ir.paths import (aoti_path, package, resolve_structure,     # noqa: E402
+                      se_a_bin)
 from ir.torch_backend import load_ir_package                    # noqa: E402
 from ir.torch_chain import TorchChain, engine_dtype             # noqa: E402
 from tools.perf_round import read_pdb, engine_order             # noqa: E402
@@ -38,7 +39,11 @@ def main():
     tag = sys.argv[1] if len(sys.argv) > 1 else "compress"
     iters = int(sys.argv[2]) if len(sys.argv) > 2 else 200
 
-    coords, _box3, names = read_pdb(MIX_PDB)
+    # The same structure `se_a_bin` resolved the products against.  Reading a different
+    # one here and there -- which is what MIX_PDB (first .pdb by sort order) amounts to
+    # once products are involved -- times the descriptor against a plan built for
+    # another atom count, and no number in the output says so.
+    coords, _box3, names = read_pdb(resolve_structure())
     natoms = len(names)
     atypes = np.asarray([["O", "H"].index(n) for n in names], np.int32)
     coords, atypes = engine_order(coords, atypes)
