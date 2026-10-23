@@ -107,6 +107,34 @@ def pdb_from_topology(topology, path):
     return path
 
 
+def _to_caller_order(x, order):
+    """Engine (type-grouped) order -> the order the caller passed.
+
+    `eval` sorts the coordinates by type before handing them to the engine, because the
+    descriptor gathers by type and the plan was built in that order.  Everything the
+    engine hands back -- forces, and the descriptor matrix -- is therefore in *that*
+    order, and putting it back is part of the contract, not a courtesy.
+
+    It was left out.  `order` was computed and used only to permute the input, so the
+    returned F and D were right in shape, right in value, and attached to the wrong
+    atoms.  Nothing downstream could tell: comparing those forces against a reference
+    gives a large number that reads as a physics disagreement, and `max|F|`, the
+    temperature and the energy are all unchanged by a permutation.  That is why it
+    survived four rounds of testing that included real MD -- every criterion in the
+    battery was permutation-invariant, and none of them asked whether F[i] was the force
+    on the atom at index i.
+
+    `order[i]` is the caller's index of the atom the engine holds at position i, so
+    `out[order] = x` is the inverse.
+    """
+    if order is None:
+        return x
+    import numpy as np
+    out = np.empty_like(x)
+    out[order] = x
+    return out
+
+
 def _load_adapter(adapter=None, standalone=True):
     """Load the engine, over the stock plugin or on its own.
 
@@ -436,21 +464,29 @@ class DPCE(object):
         to satisfy that:
 
           * pass `atypes` -- the per-atom types in the SAME order as `coords`, which is
-            what `dp.atypes(names)` produces from a PDB.  The coordinates are then
-            reordered internally and the caller never has to think about it.  This is the
-            form to use for a structure that came from a file.
+            what `dp.atypes(names)` produces from a PDB.  Coordinates are reordered on
+            the way in and forces and descriptors are put back on the way out, so both
+            sides of the call are in the caller's order and the caller never has to think
+            about it.  This is the form to use for a structure that came from a file.
           * omit `atypes` -- then `coords` must already be grouped by type, in ascending
-            type order.  That is what a trajectory written by `save_engine_order` (and
-            the arrays `accuracy_vs_stock.py` compares) is in.
+            type order, and the outputs come back in that same order, unpermuted.  The
+            arrays `accuracy_vs_stock.py` compares are in this form.
+
+        **The output order is the caller's order, and it is not optional.**  An earlier
+        version permuted the input and returned the engine's order unchanged, which is
+        the one mistake here that cannot be seen from the result: the arrays have the
+        right shape and hold the right numbers, and a per-atom comparison against a
+        reference then reports a large error that looks like physics.  `max|F|`, the
+        energy and the temperature are all unchanged by a permutation, so none of them
+        notice.  If you ever see forces that look permuted, this is the place to look.
 
         Passing file-ordered coordinates without `atypes` is not detected and not
         detectable: the neighbour list is still built correctly and the numbers come out
-        plausible.  Hence the emphasis -- it is the one mistake here that will not
-        announce itself.
+        plausible.
 
         With `want_descriptor`, the descriptor matrix the engine computed is returned as
         a fourth element -- useful for checking a model against a reference, or for
-        reusing an embedding downstream.
+        reusing an embedding downstream.  It is in the caller's order too.
         """
         import numpy as np
         if self.dir is None:
@@ -461,6 +497,7 @@ class DPCE(object):
         chain = self._torch_chain()
         c = np.asarray(coords, np.float64)
 
+        order = None
         if atypes is not None:
             a = np.asarray(atypes, np.int32)
             if a.shape[0] != c.shape[-2]:
@@ -473,10 +510,10 @@ class DPCE(object):
         b = np.asarray(box, np.float64).reshape(-1)
         if c.ndim == 2:
             self._check_natoms(c)
-            return self._eval_one(chain, c, b, want_descriptor)
+            return self._eval_one(chain, c, b, want_descriptor, order)
         bb = np.asarray(box, np.float64).reshape(len(c), -1)
-        return [self._eval_one(chain, f, box, want_descriptor)
-                for f, box in zip(c, bb)]
+        return [self._eval_one(chain, f, bx, want_descriptor, order)
+                for f, bx in zip(c, bb)]
 
     def _check_natoms(self, coords):
         """Refuse a system of the wrong size, loudly.
@@ -495,16 +532,20 @@ class DPCE(object):
                 "fix is to export for this one:  DPCE_PDB=<structure> python "
                 "tools/export_products.py %s" % (self.natoms, got, self.tag))
 
-    def _eval_one(self, chain, coords, box9, want_descriptor):
+    def _eval_one(self, chain, coords, box9, want_descriptor, order=None):
+        """One configuration.  `coords` is already in engine order; `order` undoes that
+        for the per-atom outputs.  See `_to_caller_order`."""
         import numpy as np
         e, _ae, F, V = chain.run_host(np.ascontiguousarray(coords, np.float64), box9)
-        out = (float(e), np.asarray(F, np.float64).reshape(-1, 3),
+        # The virial is a sum over all atoms -- a permutation cannot change it -- so it
+        # is the one output that needs no undoing.
+        out = (float(e), _to_caller_order(np.asarray(F, np.float64).reshape(-1, 3), order),
                np.asarray(V, np.float64).reshape(3, 3))
         if not want_descriptor:
             return out
         D = chain.D
         d = D.detach().cpu().numpy() if hasattr(D, "detach") else np.asarray(D)
-        return out + (d[:self.natoms].copy(),)
+        return out + (_to_caller_order(d[:self.natoms].copy(), order),)
 
     # -- reporting --------------------------------------------------------------------
 

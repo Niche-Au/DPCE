@@ -172,6 +172,31 @@ NLIST_LIB = os.path.join(V14, "src", "neighbor", "libdpce_nlist.so")
 MIX_PDB = pdb_path()
 
 
+def use_local_scratch():
+    """Keep the toolkits' scratch directories inside the tree.
+
+    Torch's Inductor and the C++ build it drives both write to `$TMPDIR`, which is `/tmp`
+    on most machines.  Left alone, an export that dies partway leaves its build directory
+    behind -- and a directory that is nobody's is nobody's to clean up.  One shared node
+    had accumulated 450 of them, 2.6 GB, over a week of repeated test runs on the same
+    model, all of it invisible from inside the package.
+
+    Inside the tree they are visible, attributable, and go away with `results/`.  That
+    also makes true what `check_regression.sh` says about this package: it can be dropped
+    anywhere and leaves nothing behind outside itself.
+
+    Not an override: a caller who set either variable has said where they want their
+    scratch, and this is a default, not a policy.
+    """
+    scratch = os.path.join(RESULTS_DIR, ".tmp")
+    if not os.environ.get("TMPDIR"):
+        os.makedirs(scratch, exist_ok=True)
+        os.environ["TMPDIR"] = scratch
+    if not os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
+        os.makedirs(os.path.join(scratch, "inductor"), exist_ok=True)
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(scratch, "inductor")
+
+
 def package(tag):
     return os.path.join(PKG_DIR, tag + ".dpce")
 

@@ -41,6 +41,11 @@ class ExportWrapper(torch.nn.Module):
 
 
 def main():
+    # This file can be run on its own (the error messages and docs both say so), and then
+    # nothing has pointed Inductor's build directory inside the tree -- it would go to
+    # /tmp and stay there if this dies.  See ir.paths.use_local_scratch.
+    from ir.paths import use_local_scratch
+    use_local_scratch()
     tag = sys.argv[1] if len(sys.argv) > 1 else "compress"
     # DPCE_AOTI_DTYPE=float32 exports the fp32 fitting net under the matching filename.
     # This is a build-time choice and the artifact's name carries it, so the runtime never

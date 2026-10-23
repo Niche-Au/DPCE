@@ -1,11 +1,13 @@
 #!/bin/bash
-# Regression checks for the two failure classes that the normal tests miss.
+# Regression checks for the failure classes that the normal tests miss.
 #
 #   bash scripts/check_regression.sh [tag]
 #
-# Neither of these is caught by the accuracy comparison, and that is the point: the
+# None of these is caught by the accuracy comparison, and that is the point.  The
 # accuracy tool evaluates one frame at a time and cannot see a state machine that goes
-# wrong across frames, or a kernel that never finishes.
+# wrong across frames, or a kernel that never finishes; and every number it reports --
+# energy, max|F|, temperature, density -- is unchanged by a permutation of the atoms, so
+# it cannot see a per-atom output that comes back in the wrong order either.
 #
 #   A. divergent-barrier / livelock
 #      The `fits` flag in kn_nlist decides which of two write paths the block takes, and
@@ -27,6 +29,12 @@
 #      void* whose width comes from the build.  The adapter now refuses to start if the
 #      two CUDA modules disagree, so the check is that a deliberately mismatched build is
 #      REJECTED rather than quietly producing wrong numbers.
+#
+#   C. per-atom outputs come back in the CALLER's order
+#      `eval` sorts atoms by type on the way in, so it has to un-sort the forces and the
+#      descriptor matrix on the way out.  It did not, and nothing noticed for a long
+#      time, because everything else here is permutation-invariant.  `test_eval_order.py`
+#      is the one check that asks whether F[i] is the force on atom i.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -89,6 +97,20 @@ print("  descriptor %d bytes, DAG interpreter %d bytes" % tuple(out.values()))
 sys.exit(0 if len(set(out.values())) == 1 else 1)
 PY
 if [ $? -ne 0 ]; then echo "  FAIL  the two modules disagree"; FAILN=$((FAILN+1)); fi
+
+echo
+echo "=== C. eval() returns per-atom output in the caller's order ==="
+if [ -f "$SRC/tests/test_eval_order.py" ]; then
+    if python "$SRC/tests/test_eval_order.py" "$TAG" > $SCRATCH/regression_eval_order.log 2>&1; then
+        grep -E "PASS|FAIL" $SCRATCH/regression_eval_order.log | sed 's/^/  /'
+    else
+        echo "  FAIL  see $SCRATCH/regression_eval_order.log"
+        sed 's/^/  /' $SCRATCH/regression_eval_order.log | tail -12
+        FAILN=$((FAILN+1))
+    fi
+else
+    echo "  SKIP  test_eval_order.py not present"
+fi
 
 echo
 if [ "$FAILN" -eq 0 ]; then echo "=== all regression checks passed ==="; exit 0

@@ -155,6 +155,16 @@ def _step_env(plan_dir, perf_dir, ir_dir, pdb, extra=None):
     env["DPCE_PERF_DIR"] = perf_dir
     env["DPCE_IR_DIR"] = ir_dir
     env["DPCE_PDB"] = pdb
+    # Torch's Inductor writes an AOTI build directory to $TMPDIR, which is /tmp by
+    # default.  A step that succeeds removes it; one that dies leaves it, and a directory
+    # in /tmp is nobody's -- a shared node had accumulated 450 of them, 2.6 GB, over a
+    # week of repeated test runs.  Inside the tree they are visible and go away with
+    # results/, which is also what lets this package claim it leaves nothing behind
+    # outside itself.
+    scratch = os.path.join(ROOT, "results", ".tmp")
+    os.makedirs(scratch, exist_ok=True)
+    env.setdefault("TMPDIR", scratch)
+    env.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(scratch, "inductor"))
     # Inductor links its generated C++ against -lcuda, and the toolkit ships libcuda.so
     # only as a stub.  Without this the AOTI step dies in collect2 several minutes in.
     stubs = os.environ.get("DPCE_CUDA_STUBS")

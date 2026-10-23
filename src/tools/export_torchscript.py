@@ -51,6 +51,8 @@ class ExportWrapper(torch.nn.Module):
 
 
 def main():
+    from ir.paths import use_local_scratch          # see export_aoti.py
+    use_local_scratch()
     tag = sys.argv[1] if len(sys.argv) > 1 else "compress"
     # Same build-time choice as export_aoti.py, and the same reasoning: a traced artifact
     # has its dtype baked in, so an fp32 engine needs an fp32 trace, and the filename is
