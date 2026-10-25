@@ -127,8 +127,11 @@ def main():
     import json
     meta = {"natoms": int(natoms), "ndesc": int(ndesc),
             "dtype": "float32" if dt == torch.float32 else "float64", "tag": tag}
-    with open(path + ".meta.json", "w") as f:
-        json.dump(meta, f, indent=1)
+    # Atomic, like every other writer here that targets a shared path: this file lands in
+    # the products directory, and a second job rebuilding the same model can be writing
+    # its own copy at the same time.
+    from ir.paths import write_atomic
+    write_atomic(path + ".meta.json", json.dumps(meta, indent=1) + "\n")
     print("  meta: %s" % meta)
 
     # Timing is opt-in.  Compiling is CPU work and can run while the GPU is busy; timing

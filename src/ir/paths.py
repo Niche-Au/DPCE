@@ -172,6 +172,41 @@ NLIST_LIB = os.path.join(V14, "src", "neighbor", "libdpce_nlist.so")
 MIX_PDB = pdb_path()
 
 
+def write_atomic(path, text):
+    """Write `text` to `path` in one step, so no reader can see a prefix of it.
+
+    Every writer in this package that targets a path another process may also be reading
+    goes through here.  It is one function on purpose: the first version of this was two,
+    and the file that was missed -- the normalised structure, written next to the input
+    by every `structure()` call -- tore under exactly the load the first fix was written
+    for, and produced
+
+        ValueError: Misaligned residue name: ATOM    414  H2  SO
+
+    which is a reader halfway through a line.  `open(path, "w")` truncates the moment it
+    is called; that is the whole mechanism, and it applies to every writer that does not
+    rename.
+
+    A writer that dies leaves `<name>.<pid>.tmp` behind.  No reader ever asks for that
+    name, so the debris is inert rather than a hazard.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def use_local_scratch():
     """Keep the toolkits' scratch directories inside the tree.
 

@@ -35,6 +35,12 @@ import os
 import sys
 from collections import Counter, defaultdict
 
+_SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from ir.paths import write_atomic as _write_atomic          # noqa: E402
+
 # Records this tool rewrites.  Everything else (CRYST1, TER, CONECT, REMARK, ...) is
 # copied through byte for byte -- in particular CRYST1 keeps its cell angles, which
 # is what makes a triclinic box survive the trip.
@@ -125,8 +131,11 @@ def normalize(path, out_path, verbose=True):
         line = line[:76] + elem.rjust(2) + line[78:]
         out.append(line.rstrip() + "\n")
 
-    with open(out_path, "w") as f:
-        f.writelines(out)
+    # Whole-file-and-rename, not open-and-write.  This file is written next to the input
+    # and rewritten by EVERY `structure()` call, so several jobs sharing a structure
+    # share this path; a reader that catches a plain write sees half a line, which is
+    # what `Misaligned residue name: ATOM    414  H2  SO` is.
+    _write_atomic(out_path, "".join(out))
 
     if verbose:
         print("in  : %s" % path)

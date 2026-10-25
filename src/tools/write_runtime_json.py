@@ -116,9 +116,11 @@ def write(tag, elem_size=None):
         "fitting_kind": kind,
         "elem_size": int(elem_size),
     }
+    # Atomic: the adapter reads this file when it builds a Context, and it sits in a
+    # directory another job may be writing at the same moment.
+    from ir.paths import write_atomic
     path = os.path.join(pd, "runtime.json")
-    with open(path, "w") as f:
-        json.dump(meta, f, indent=1)
+    write_atomic(path, json.dumps(meta, indent=1) + "\n")
     print("wrote %s" % path)
     for k, v in meta.items():
         print("  %-13s %s" % (k, v))

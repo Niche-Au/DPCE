@@ -62,23 +62,33 @@ def sanitize(name):
     """
     out = "".join(ch if ch in ALLOWED else "_" for ch in str(name)).strip("._-")
     if not out:
-        out = "x" + hashlib.sha1(str(name).encode("utf-8")).hexdigest()[:8]
+        # Nothing usable survived, so there is nothing readable to fall back to -- but a
+        # bare hash would say even less.  The prefix at least tells the reader why this
+        # one looks the way it does; the digits behind it are only there to keep two such
+        # names apart.
+        out = "unnamed-" + hashlib.sha1(str(name).encode("utf-8")).hexdigest()[:8]
     return out
 
 
 def types_token(type_map, limit=24):
     """`['O','H']` -> `O-H`.
 
-    Long type maps (a general-purpose model can carry dozens of elements) are truncated
-    and given a short hash of the full list, so the directory name stays readable without
-    ever becoming ambiguous.
+    Long type maps (a general-purpose model can carry dozens of elements) do not fit in a
+    path, so the list is cut short -- and the cut is marked by the NUMBER of types, not by
+    a hash.  `O-H-C-N-Si-...(87 types)` is something a person can read and act on; the
+    six hex digits this used to end with were not.
+
+    Two different models whose type lists agree over the first `limit` characters and have
+    the same count would share a directory.  That is not a correctness problem and does
+    not need a hash to prevent: the manifest fingerprint, which is a field inside
+    manifest.json rather than part of any name, is what decides whether products may be
+    reused, and it will refuse.  The cost of a collision is a rebuild, not a wrong number.
     """
     parts = [sanitize(t) for t in type_map]
     joined = "-".join(parts)
     if len(joined) <= limit:
         return joined
-    h = hashlib.sha1(("|".join(str(t) for t in type_map)).encode("utf-8")).hexdigest()[:6]
-    return joined[:limit].rstrip("-") + "-" + h
+    return "%s-%dtypes" % (joined[:limit].rstrip("-"), len(parts))
 
 
 def dir_name(natoms, type_map, precision):

@@ -25,10 +25,10 @@ platform hands out the most recently registered one, so the stock plugin has to 
 imported first (it is, by `_load_adapter`) and the adapter second.  A run that shows no
 `[dpce-ir] path=` line in its log is running the stock engine.
 """
-import hashlib
 import json
 import os
 import sys
+import time
 
 _SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SRC not in sys.path:
@@ -36,7 +36,7 @@ if _SRC not in sys.path:
 
 from ir import products as P                                    # noqa: E402
 from ir.paths import (ADAPTER_LIB, GRAPHS, ROOT,               # noqa: E402
-                      STANDALONE_LIB, pdb_path)
+                      STANDALONE_LIB, pdb_path, write_atomic)
 
 __all__ = ["DPCE", "load", "available"]
 
@@ -109,42 +109,10 @@ def topology_to_pdb_text(topology):
     return "".join(out)
 
 
-def write_complete(path, text):
-    """Write `text` to `path` in one step, and only ever whole.
-
-    The file appears under its final name only after its entire content is on disk, so
-    no reader can see a prefix of it.  This is not a nicety: `open(path, "w")` truncates
-    the moment it is called, so the previous version of this writer -- which opened the
-    final name and then wrote 1296 lines into it -- let a concurrent reader observe the
-    file after a single 8 KiB buffer had been flushed.  Two jobs sharing one tag and one
-    atom count collided on that path, the reader got 102 atoms out of 1296, and the only
-    reason it was not silent is that the read-back count disagreed with the count taken
-    moments earlier.  The reported symptom was "resubmit and it works", which is what a
-    race looks like when nobody knows there is one.
-
-    The caller names the file after a hash of `text`, so the name and the content are the
-    same fact.  Two writers with the same content target the same name and write the same
-    bytes; two writers with different content target different names.  There is nothing
-    left to order, and no lock is needed.
-
-    A writer that dies leaves `<name>.<pid>.tmp` behind.  That name is not a name any
-    reader ever asks for, so the debris is inert rather than a hazard.
-    """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    try:
-        with open(tmp, "w") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    return path
+# The one implementation lives in ir.paths, so every writer that targets a path another
+# process may be reading shares it.  This alias keeps the name readable at the call site;
+# `write_complete` is what the placeholder-structure code below reads as.
+write_complete = write_atomic
 
 
 def _to_caller_order(x, order):
@@ -324,16 +292,22 @@ class DPCE(object):
     def _products_for(self, topology):
         """Products sized for this topology, generating a structure if none was given."""
         if self.dir is None and not self.pdb:
-            # Named by its own content.  The path is not "where the placeholder lives",
-            # it is *which* placeholder this is -- so the file under that name is the
-            # intended bytes or it is nothing, and there is no third possibility to
-            # handle.  A fixed name would have to be checked for staleness, and two
-            # systems with the same tag and the same atom count but different elements
-            # would take turns overwriting it.
+            # The name says what the file is and when it was made, in that order of
+            # importance: which system, how many atoms, and a timestamp.  Nothing in it
+            # is a hash.  A name is for a person reading a directory listing; the
+            # fingerprint that decides whether products may be reused is a *value* in
+            # manifest.json, where a machine reads it and nobody has to.
+            #
+            # The timestamp is what makes the name unique, and that is the whole reason
+            # this file no longer collides: two jobs, one tag, one atom count, neither
+            # given a structure, get a name each instead of taking turns on one path.  It
+            # also means no reuse question arises -- there is nothing already there to
+            # decide about.
             text = topology_to_pdb_text(topology)
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
             gen = os.path.join(self.root, ".inputs",
-                               "%s.n%d.%s.pdb" % (self.tag, topology.getNumAtoms(), digest))
+                               "%s.n%d.%s.%d.pdb"
+                               % (self.tag, topology.getNumAtoms(),
+                                  time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
             self.pdb = write_complete(gen, text)
         # `pdb` is passed positionally to _ensure_products and must not also be in
         # _export_kw, which carries the caller's export options.

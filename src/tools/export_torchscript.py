@@ -101,8 +101,8 @@ def main():
     import json
     meta = {"natoms": int(natoms), "ndesc": int(ndesc),
             "dtype": "float32" if dt == torch.float32 else "float64", "tag": tag}
-    with open(out + ".meta.json", "w") as f:
-        json.dump(meta, f, indent=1)
+    from ir.paths import write_atomic          # see export_aoti.py
+    write_atomic(out + ".meta.json", json.dumps(meta, indent=1) + "\n")
     print("  meta: %s" % meta)
     return 0
 
