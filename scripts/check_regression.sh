@@ -35,6 +35,13 @@
 #      descriptor matrix on the way out.  It did not, and nothing noticed for a long
 #      time, because everything else here is permutation-invariant.  `test_eval_order.py`
 #      is the one check that asks whether F[i] is the force on atom i.
+#
+#   D. the generated placeholder structure is written whole or not at all
+#      Two jobs, one tag, one atom count, neither given a structure: both generate
+#      `.inputs/<tag>.n<n>.pdb` from their topology.  The writer used to open the final
+#      name with "w" -- truncating on the spot -- and then write 1296 lines into it, so a
+#      reader could catch it after one 8 KiB buffer.  Reported as "loaded as 102 atoms
+#      but the file has 1296 ATOM lines", and as "submit it again and it works".
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -110,6 +117,20 @@ if [ -f "$SRC/tests/test_eval_order.py" ]; then
     fi
 else
     echo "  SKIP  test_eval_order.py not present"
+fi
+
+echo
+echo "=== D. the placeholder structure is never readable half-written ==="
+if [ -f "$SRC/tests/test_placeholder_atomic.py" ]; then
+    if python "$SRC/tests/test_placeholder_atomic.py" > $SCRATCH/regression_placeholder.log 2>&1; then
+        grep "torn" $SCRATCH/regression_placeholder.log | sed 's/^/  /'
+    else
+        echo "  FAIL  see $SCRATCH/regression_placeholder.log"
+        sed 's/^/  /' $SCRATCH/regression_placeholder.log | tail -8
+        FAILN=$((FAILN+1))
+    fi
+else
+    echo "  SKIP  test_placeholder_atomic.py not present"
 fi
 
 echo

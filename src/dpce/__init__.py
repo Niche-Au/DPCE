@@ -25,6 +25,7 @@ platform hands out the most recently registered one, so the stock plugin has to 
 imported first (it is, by `_load_adapter`) and the adapter second.  A run that shows no
 `[dpce-ir] path=` line in its log is running the stock engine.
 """
+import hashlib
 import json
 import os
 import sys
@@ -76,8 +77,8 @@ def _resolve_pdb(pdb):
     return resolve_structure(pdb)
 
 
-def pdb_from_topology(topology, path):
-    """Write a minimal PDB describing a topology, for callers who never had one.
+def topology_to_pdb_text(topology):
+    """A minimal PDB describing a topology, as text.
 
     The export reads exactly two things from a structure: how many atoms there are, and
     what element each one is.  A topology knows both, and knows them better -- it is what
@@ -90,20 +91,59 @@ def pdb_from_topology(topology, path):
     filled from the topology's own elements, which is the part that matters: a PDB whose
     element column is blank is the reason `read_pdb` once handed the export an empty
     element name.
+
+    A pure function returning text, deliberately: the caller decides where it goes, and
+    the name it goes under is derived from this text.  See `write_complete`.
+    """
+    out = ["REMARK   generated from an OpenMM Topology; coordinates are placeholders\n",
+           "CRYST1%9.3f%9.3f%9.3f%7.2f%7.2f%7.2f P 1           1\n"
+           % (1.0, 1.0, 1.0, 90.0, 90.0, 90.0)]
+    for i, atom in enumerate(topology.atoms(), 1):
+        el = atom.element.symbol if atom.element is not None else atom.name[:1]
+        res = atom.residue
+        out.append("ATOM  %5d %-4s%1s%3s %1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
+                   % (i, atom.name[:4], " ", (res.name or "UNK")[:3],
+                      (res.chain.id or "A")[:1], res.index + 1,
+                      0.0, 0.0, 0.0, 1.00, 0.00, el[:2]))
+    out.append("END\n")
+    return "".join(out)
+
+
+def write_complete(path, text):
+    """Write `text` to `path` in one step, and only ever whole.
+
+    The file appears under its final name only after its entire content is on disk, so
+    no reader can see a prefix of it.  This is not a nicety: `open(path, "w")` truncates
+    the moment it is called, so the previous version of this writer -- which opened the
+    final name and then wrote 1296 lines into it -- let a concurrent reader observe the
+    file after a single 8 KiB buffer had been flushed.  Two jobs sharing one tag and one
+    atom count collided on that path, the reader got 102 atoms out of 1296, and the only
+    reason it was not silent is that the read-back count disagreed with the count taken
+    moments earlier.  The reported symptom was "resubmit and it works", which is what a
+    race looks like when nobody knows there is one.
+
+    The caller names the file after a hash of `text`, so the name and the content are the
+    same fact.  Two writers with the same content target the same name and write the same
+    bytes; two writers with different content target different names.  There is nothing
+    left to order, and no lock is needed.
+
+    A writer that dies leaves `<name>.<pid>.tmp` behind.  That name is not a name any
+    reader ever asks for, so the debris is inert rather than a hazard.
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write("REMARK   generated from an OpenMM Topology; coordinates are placeholders\n")
-        f.write("CRYST1%9.3f%9.3f%9.3f%7.2f%7.2f%7.2f P 1           1\n"
-                % (1.0, 1.0, 1.0, 90.0, 90.0, 90.0))
-        for i, atom in enumerate(topology.atoms(), 1):
-            el = atom.element.symbol if atom.element is not None else atom.name[:1]
-            res = atom.residue
-            f.write("ATOM  %5d %-4s%1s%3s %1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
-                    % (i, atom.name[:4], " ", (res.name or "UNK")[:3],
-                       (res.chain.id or "A")[:1], res.index + 1,
-                       0.0, 0.0, 0.0, 1.00, 0.00, el[:2]))
-        f.write("END\n")
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -284,9 +324,17 @@ class DPCE(object):
     def _products_for(self, topology):
         """Products sized for this topology, generating a structure if none was given."""
         if self.dir is None and not self.pdb:
+            # Named by its own content.  The path is not "where the placeholder lives",
+            # it is *which* placeholder this is -- so the file under that name is the
+            # intended bytes or it is nothing, and there is no third possibility to
+            # handle.  A fixed name would have to be checked for staleness, and two
+            # systems with the same tag and the same atom count but different elements
+            # would take turns overwriting it.
+            text = topology_to_pdb_text(topology)
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
             gen = os.path.join(self.root, ".inputs",
-                               "%s.n%d.pdb" % (self.tag, topology.getNumAtoms()))
-            self.pdb = pdb_from_topology(topology, gen)
+                               "%s.n%d.%s.pdb" % (self.tag, topology.getNumAtoms(), digest))
+            self.pdb = write_complete(gen, text)
         # `pdb` is passed positionally to _ensure_products and must not also be in
         # _export_kw, which carries the caller's export options.
         return self._ensure_products(self.pdb)
