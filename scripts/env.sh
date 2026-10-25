@@ -16,6 +16,25 @@
 DPCE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export DPCE_ROOT
 
+# Machine-specific paths, if this tree carries them -- see the file's own header.
+# Sourced FIRST, and it never overwrites anything already set, so a site that configures
+# its own environment (or a caller who exports a variable by hand) keeps control.
+# A tree without this file behaves exactly as before.
+if [ -f "$DPCE_ROOT/env.sh" ]; then
+    . "$DPCE_ROOT/env.sh"
+fi
+
+# Which architecture to compile for.  Asked of the card rather than written down, because
+# a wrong value costs a rebuild and the card is the authority: `compute_cap` reads 8.0 /
+# 8.6 / 8.9 / 7.0 on the cards this runs on.  First GPU wins when there are several, and
+# an explicit DPCE_ARCH still wins over this.
+if [ -z "${DPCE_ARCH:-}" ]; then
+    _cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null           | head -1 | tr -d '. ')
+    [ -n "$_cc" ] && export DPCE_ARCH=sm_$_cc
+    unset _cc
+fi
+export DPCE_ARCH=${DPCE_ARCH:-sm_70}
+
 # The Python environment with openmm + the OpenMMDeepmdPlugin + deepmd-kit + torch.
 # Overridden by DPCE_ENV; otherwise the conda environment that is active, otherwise a
 # sibling env/ inside this package.  No absolute path into any particular machine.
@@ -67,12 +86,56 @@ export DPCE_NVCC=${DPCE_NVCC:-$DPCE_CUDA/bin/nvcc}
 export DPCE_CUDA_INC=${DPCE_CUDA_INC:-$(dpce_cuda_sub include)}
 export DPCE_CUDA_LIB=${DPCE_CUDA_LIB:-$(dpce_cuda_sub lib64 lib)}
 
+# --- DeePMD's own C++ headers, for the OpenMM adapter -------------------------------
+#
+# The adapter is compiled against the stock plugin's interface, which means it includes
+# `deepmd/deepmd.hpp`.  That header is not part of the Python package and not part of the
+# toolkit; it comes with a deepmd-kit install, in its own include/ directory -- which is
+# frequently a different directory from the environment DPCE_ENV names.  On one machine
+# it was only in the conda root that also carried torch, so it is looked for there too.
+#
+# Found rather than configured, and only when it is actually there: a machine without
+# deepmd-kit headers is a machine that cannot build the override adapter, and that is a
+# real limitation rather than something to paper over.  The standalone adapter, which is
+# what the Python entry point uses, does not need these.
+dpce_deepmd_inc() {
+    local c
+    for c in "${DPCE_DEEPMD_INC:-}" "$DPCE_ENV/include"              "${DPCE_TORCH_ROOT:+$DPCE_TORCH_ROOT/include}"              "$DPCE_ENV"/lib/python*/site-packages/deepmd/include; do
+        if [ -n "$c" ] && [ -f "$c/deepmd/deepmd.hpp" ]; then
+            printf '%s' "$c"; return
+        fi
+    done
+}
+DPCE_DEEPMD_INC=$(dpce_deepmd_inc)
+if [ -n "$DPCE_DEEPMD_INC" ]; then
+    export DPCE_DEEPMD_INC
+    export CPLUS_INCLUDE_PATH=$DPCE_DEEPMD_INC${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}
+fi
+
+# The linker needs the same two directories: the environment's lib/ and its plugins/
+# (where libdeepmd.so and the stock plugin's own libraries sit).
+for _d in "$DPCE_ENV/lib" "$DPCE_ENV/lib/plugins"; do
+    [ -d "$_d" ] && export LIBRARY_PATH=$_d${LIBRARY_PATH:+:$LIBRARY_PATH}
+done
+unset _d
+
 # libcuda.so only exists as a stub in the toolkit, and the conda env ships
 # libcudart.so.12 with no bare .so symlink, so these two directories are both needed
 # and are not interchangeable.
 export DPCE_CUDA_STUBS=${DPCE_CUDA_STUBS:-$(dpce_cuda_sub lib64/stubs lib/stubs)}
 
-export LD_LIBRARY_PATH=$DPCE_ENV/lib:$DPCE_CUDA_LIB:$DPCE_ROOT/src/generic:$DPCE_ROOT/src/torch_shim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+# torch's C++ libraries, when they live outside the Python environment (they often do --
+# DPCE_TORCH_ROOT is already what the build uses to find torch's headers, and the runtime
+# needs the matching .so for the same reason).  Added only when it is not what DPCE_ENV
+# already provides, so the common layout is untouched.
+dpce_torch_lib() {
+    local d
+    for d in "${DPCE_TORCH_ROOT:+$DPCE_TORCH_ROOT/lib}" "$DPCE_ENV/lib"; do
+        [ -n "$d" ] && [ -d "$d" ] && { printf '%s' "$d"; return; }
+    done
+}
+
+export LD_LIBRARY_PATH=$DPCE_ENV/lib:$DPCE_CUDA_LIB:$DPCE_ROOT/src/generic:$DPCE_ROOT/src/torch_shim${DPCE_TORCH_ROOT:+:$DPCE_TORCH_ROOT/lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
 # --- deepmd's own dependency, and the reason this is a separate function ------------
 #
@@ -164,7 +227,12 @@ dpce_abspath() {
 
 # `import dpce` should work in any script without the caller writing sys.path, which is
 # one less line for them to carry and one less thing to get wrong.
-export PYTHONPATH=$DPCE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}
+#
+# DPCE_PYLIBS is the same service for torch and tensorflow when they were installed
+# somewhere other than the environment DPCE_ENV names -- a `pip install --target`
+# directory, a shared read-only pile, whatever the site did.  Exported rather than
+# prepended in place: putting it first would shadow the environment's own packages.
+export PYTHONPATH=$DPCE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}${DPCE_PYLIBS:+:$DPCE_PYLIBS}
 
 # Fail here rather than three steps later with `python: command not found`.
 if [ ! -x "$DPCE_ENV/bin/python" ]; then

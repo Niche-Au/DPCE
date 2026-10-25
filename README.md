@@ -11,12 +11,17 @@
 包里自带两个压缩好的水模型和配套结构，下面四条命令可以原样跑。
 
 ```bash
-# 0. 告诉它 Python 环境在哪（有 openmm + OpenMMDeepmdPlugin + deepmd-kit + torch 的那个）
-export DPCE_ENV=/path/to/conda/env
-export DPCE_ARCH=sm_89          # 按卡设：V100=70 / A100=80 / 3090=86 / 4090=89
-export DPCE_FP=float            # 消费卡（3090/4090）设 float；数据中心卡不用设
-                                #   它同时管编译和导出，只在这里设一次，后面不用再提
-. scripts/env.sh                # 必须在上面几个 export 之后
+. scripts/env.sh                # 一行就够，它自己把环境配好
+
+#    它自己会找：Python 环境、CUDA、dp、显卡架构，以及这台机器上 torch / tensorflow
+#    所在的位置。**什么都不用先 export。**
+#
+#    只有在找不到的时候才需要手工指，写在 source 之前：
+#      export DPCE_ENV=/path/to/conda/env      有 openmm + 插件 + deepmd-kit 的那个
+#      export DPCE_TORCH_ROOT=/path/to/torch   torch 的 C++ 头文件和库在哪
+#      export DPCE_FP=float                    消费卡（3090/4090）设 float，数据中心卡不用设
+#    或者直接改包根目录下的 `env.sh`：这台机器特有的路径都放在那一个文件里，
+#    换机器只改它。
 
 # 1. 编译（第一次做一次，约一分钟）
 bash scripts/build_all.sh
@@ -31,7 +36,9 @@ bash scripts/run_production.sh graph-compress 200
 
 结果在 `results/prod/graph-compress_prod.log` 和 `.json`（`.dcd` 需要设 `DCD=<间隔>`）。
 
-**日志里必须有 `[dpce-ir] path=` 这一行** —— 没有就是本引擎没加载上，那次量到的不是它。
+**运行时屏幕输出里必须有 `[dpce-ir] path=` 这一行** —— 它在屏幕上，
+不在 `results/prod/*.log` 里（那个文件是能量/温度那些数据列）。
+没有这一行就是本引擎没加载上，那次量到的不是它。
 
 ### 换你自己的体系
 
@@ -100,6 +107,7 @@ E, F, V, D = dp.eval(coords, box, atypes=dp.atypes(names), want_descriptor=True)
 ## 三、目录
 
 ```
+env.sh       这台机器特有的路径，换机器只改这个文件
 scripts/     命令行脚本（全部相对路径，包可以随便放）
 src/         源码
 models/      放 .pb 的地方（文件名去掉 .pb 就是 tag）
