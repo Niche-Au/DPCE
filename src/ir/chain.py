@@ -117,9 +117,37 @@ class DeviceChain(object):
         if atypes is not None:
             self.set_types(atypes)
 
+    def close(self):
+        """Release both modules' device buffers.
+
+        The counterpart of TorchChain.close: `dpce_se_a_create` and `dpce_generic_create`
+        allocate the descriptor, the lookup tables and the plan's arena, and nothing here
+        freed them -- this class had no destructor either.  See that one for the measured
+        cost.
+        """
+        hsea = getattr(self, "_hsea", None)
+        hgen = getattr(self, "_hgen", None)
+        sa = getattr(self, "_sa", None)
+        ge = getattr(self, "_ge", None)
+        self._hsea = self._hgen = None
+        if hgen and ge is not None:
+            ge.dpce_generic_destroy(ctypes.c_void_p(hgen))
+        if hsea and sa is not None:
+            sa.dpce_se_a_destroy(ctypes.c_void_p(hsea))
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _bind(self):
         sa, ge = self._sa, self._ge
         V = ctypes.c_void_p
+        sa.dpce_se_a_destroy.argtypes = [V]
+        sa.dpce_se_a_destroy.restype = None
+        ge.dpce_generic_destroy.argtypes = [V]
+        ge.dpce_generic_destroy.restype = None
         sa.dpce_se_a_error.restype = ctypes.c_char_p
         sa.dpce_se_a_create.restype = V
         sa.dpce_se_a_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]

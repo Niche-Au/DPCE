@@ -428,6 +428,24 @@ class DPCE(object):
 
     # -- analysis ---------------------------------------------------------------------
 
+    def close(self):
+        """Release the device buffers this object is holding.
+
+        The chain owns the descriptor module's memory (see `ir.torch_chain`), so an object
+        that is dropped without this keeps it until the process exits.  Called by
+        `__del__`, and worth calling explicitly in a loop that builds many.
+        """
+        ch = getattr(self, "_chain", None)
+        self._chain = None
+        if ch is not None:
+            ch.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _torch_chain(self):
         """The descriptor + fitting net, for evaluating configurations without OpenMM.
 

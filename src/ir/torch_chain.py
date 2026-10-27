@@ -53,6 +53,61 @@ def engine_dtype(lib_dir=None):
     return torch.float32 if n == 4 else torch.float64
 
 
+# One loaded AOTI package per (path, file identity) per process.
+#
+# `aoti_load_package` loads a CUDA module and allocates its device buffers, and loading
+# the same artifact again does not free the previous one -- nor is it recovered when the
+# chain that asked for it is dropped.  A process that evaluates repeatedly (a scan, an
+# analysis over many frames) reloads the same .pt2 every time, so that leak is
+# proportional to the number of evaluations, not to the number of distinct artifacts.
+#
+# Keyed on the file's identity as well as its path, so an artifact that has been rebuilt
+# -- same path, new bytes -- is loaded rather than served from the cache.
+_AOTI_LOADED = {}
+
+# One stream per device, shared by every chain in the process.
+#
+# This used to be `torch.cuda.Stream()` per chain.  A stream of its own is what the
+# wiring wants -- the CUDA module is told to run on torch's stream, and that is how the
+# descriptor kernels and the fitting net are ordered against each other -- but a *new*
+# stream per chain is not: torch's caching allocator cannot hand a block freed on one
+# stream to an allocation on another until the two are synchronised, so a process that
+# builds chains in a loop keeps reserving new segments while the old ones sit idle.  The
+# measured signature was exactly that: reserved growing 76 MiB per iteration while
+# allocated grew 8.
+#
+# The device is part of the key because the stream has to belong to the device the
+# buffers are on.
+_CHAIN_STREAMS = {}
+
+
+def chain_stream(device):
+    idx = device.index
+    if idx is None:
+        idx = torch.cuda.current_device()
+    st = _CHAIN_STREAMS.get(idx)
+    if st is None:
+        st = torch.cuda.Stream(device=idx)
+        _CHAIN_STREAMS[idx] = st
+    return st
+
+
+def load_aoti_shared(path):
+    """The AOTI package at `path`, loaded at most once per process.
+
+    Shared between chains because a loaded package is read-only: its runner holds scratch
+    buffers, and this engine already runs one Context per process, so the calls that use
+    it are sequential by construction.
+    """
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    pkg = _AOTI_LOADED.get(key)
+    if pkg is None:
+        pkg = torch._inductor.aoti_load_package(path)
+        _AOTI_LOADED[key] = pkg
+    return pkg
+
+
 class TorchChain(object):
     """Same contract as `ir.chain.DeviceChain`, with the energy DAG in torch."""
 
@@ -104,7 +159,7 @@ class TorchChain(object):
         # handed, so the descriptor buffer is chosen per call rather than installed.
 
         # one stream, shared: the CUDA module is told to use torch's
-        self.stream = torch.cuda.Stream()
+        self.stream = chain_stream(self.device)
         torch.cuda.set_stream(self.stream)
         if self._sa.dpce_se_a_set_stream(
                 ctypes.c_void_p(self._hsea),
@@ -127,7 +182,36 @@ class TorchChain(object):
         self.aoti = None
         self.aoti_path = aoti_path
         if aoti_path:
-            self.aoti = torch._inductor.aoti_load_package(aoti_path)
+            self.aoti = load_aoti_shared(aoti_path)
+
+    def close(self):
+        """Release the descriptor module's device buffers.
+
+        `dpce_se_a_create` allocates the lookup tables, the neighbour-list scratch and the
+        descriptor storage -- 78 MiB for a 2592-atom system.  Nothing freed them: this
+        class had no destructor and nothing anywhere called `dpce_se_a_destroy`, so every
+        chain a process built kept that memory for the life of the process.  A loop that
+        builds one per iteration reached a 15 GiB card's limit in about ninety of them,
+        and the symptom was an OOM that looked like it came from somewhere else.
+
+        Measured on the deployment, one DPCE + one eval per iteration, the process's own
+        GPU memory: 704, 858, 1012, 1166, ... MiB -- 154 MiB per iteration, of which 78
+        is this handle.  The rest was the AOTI package being loaded again each time; see
+        `load_aoti_shared`.
+
+        Idempotent, and safe to call from `__del__`.
+        """
+        h = getattr(self, "_hsea", None)
+        sa = getattr(self, "_sa", None)
+        self._hsea = None
+        if h and sa is not None:
+            sa.dpce_se_a_destroy(ctypes.c_void_p(h))
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _bind(self):
         sa = self._sa
@@ -153,6 +237,10 @@ class TorchChain(object):
             f = getattr(sa, fn)
             f.restype = V
             f.argtypes = [V]
+        # Declared here so `close()` can call it.  It was missing entirely -- see the
+        # note there for what that cost.
+        sa.dpce_se_a_destroy.argtypes = [V]
+        sa.dpce_se_a_destroy.restype = None
 
     def set_types(self, atypes):
         self._atypes = np.ascontiguousarray(atypes, np.int32)
