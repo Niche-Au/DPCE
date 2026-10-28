@@ -121,6 +121,27 @@ def run(writer, label):
     return torn
 
 
+def bare_relative_name():
+    """write_complete with no directory component.
+
+    `os.makedirs(os.path.dirname(path))` raises FileNotFoundError on `''`, and a caller
+    working in their own job directory writes exactly that: `structure("reference.pdb")`.
+    Every test in this file used an absolute path, which is why the bug reached a user --
+    the collaborator's relax script was the first caller to pass a bare name.
+    """
+    import shutil
+    import tempfile
+    cwd = os.getcwd()
+    d = tempfile.mkdtemp()
+    try:
+        os.chdir(d)
+        write_complete("reference_III_432.norm.pdb", TEXT)
+        assert open("reference_III_432.norm.pdb").read() == TEXT
+    finally:
+        os.chdir(cwd)
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     print("placeholder write: whole-file-and-rename vs open-write-in-place")
     print("  body: %d ATOM lines, %d bytes" % (1296, len(TEXT)))
@@ -131,6 +152,8 @@ def main():
         print("  FAIL  the shipped writer let %d torn reads through.  A partial file" % fixed)
         print("        at the final name is exactly what produced '102 of 1296'.")
         return 1
+    bare_relative_name()
+    print("  PASS  bare relative filename (no directory component)")
     print("  PASS  the shipped writer: 0 torn reads")
     print("  (control: %d -- not asserted; it depends on timing.)" % control)
     return 0

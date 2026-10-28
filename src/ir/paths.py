@@ -190,7 +190,14 @@ def write_atomic(path, text):
     A writer that dies leaves `<name>.<pid>.tmp` behind.  No reader ever asks for that
     name, so the debris is inert rather than a hazard.
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Only when there is a directory to make.  A bare relative filename --
+    # `structure("reference_III_432.pdb")`, which is how a caller in their own job
+    # directory writes it -- has no directory component, and `os.makedirs('')` raises
+    # FileNotFoundError rather than doing nothing.  The old `open(path, "w")` needed no
+    # directory of its own, so adding this line broke a path that had always worked.
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
     try:
         with open(tmp, "w") as f:

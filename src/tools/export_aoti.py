@@ -100,7 +100,11 @@ def main():
     print("=== exporting %s with AOTInductor, %s (this takes a few minutes) ==="
           % (tag, dt))
     ep = torch.export.export(wrap, (D,))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    # A bare relative filename has no directory to make, and os.makedirs('')
+    # raises rather than doing nothing.  See ir.paths.write_atomic.
+    _d = os.path.dirname(out)
+    if _d:
+        os.makedirs(_d, exist_ok=True)
     path = torch._inductor.aoti_compile_and_package(ep, package_path=out)
 
     e_ref, ae_ref, g_ref = model.forward_grad(D)

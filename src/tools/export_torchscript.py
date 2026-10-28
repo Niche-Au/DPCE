@@ -90,7 +90,11 @@ def main():
     if de > 1e-9 or dg > 1e-9 * float(g_ref.abs().max()):
         print("  VERDICT FAIL -- not writing the artifact")
         return 1
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    # A bare relative filename has no directory to make, and os.makedirs('')
+    # raises rather than doing nothing.  See ir.paths.write_atomic.
+    _d = os.path.dirname(out)
+    if _d:
+        os.makedirs(_d, exist_ok=True)
     traced.save(out)
     print("  VERDICT PASS   wrote %.1f MB" % (os.path.getsize(out) / 1e6))
 

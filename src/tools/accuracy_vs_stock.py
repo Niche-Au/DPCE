@@ -273,7 +273,11 @@ def main():
         print("  " + "!" * 66)
 
     out = os.path.join(ROOT, "results", "accuracy_%s.json" % tag)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    # A bare relative filename has no directory to make, and os.makedirs('')
+    # raises.  See ir.paths.write_atomic.
+    _d = os.path.dirname(out)
+    if _d:
+        os.makedirs(_d, exist_ok=True)
     with open(out, "w") as fh:
         json.dump({"tag": tag, "graph": graph(tag), "engine": eng, "natoms": natoms,
                    "frames": len(per), "traj": traj,
