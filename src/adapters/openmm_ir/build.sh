@@ -55,6 +55,7 @@ fi
 echo "--- device glue (nvcc) ---"
 $NVCC -arch=$ARCH -O3 -Xcompiler -fPIC -c kernels/dpce_om_kernels.cu -o dpce_om_kernels.o
 
+if [ -e "$E/lib/libOpenMMDeepmd.so" ]; then
 echo "--- host side (g++) ---"
 g++ -O2 -fPIC -shared -std=c++11 \
     -DOPENMM_BUILDING_SHARED_LIBRARY \
@@ -77,7 +78,10 @@ g++ -O2 -fPIC -shared -std=c++11 \
 
 echo "--- result ---"
 ls -la libOpenMMDpceIrCUDA.so
-nm -D --defined-only libOpenMMDpceIrCUDA.so | grep -i 'registerKernelFactories' && echo BUILD_OK
+nm -D --defined-only libOpenMMDpceIrCUDA.so | grep -i 'registerKernelFactories' && echo BUILD_OK || true
+else
+echo "--- override skipped: $E/lib/libOpenMMDeepmd.so is not present (standalone-only) ---"
+fi
 
 # ---------------------------------------------------------------------------------
 # The standalone library: the same engine, with this package's own Force instead of the

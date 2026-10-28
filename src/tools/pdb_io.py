@@ -38,6 +38,23 @@ def count_atoms_in_file(path):
     return n
 
 
+def count_blank_elements(path):
+    """ATOM/HETATM lines whose element field (columns 77-78) is empty.
+
+    MDAnalysis' PDBWriter and many embedding tools leave that column blank while writing
+    unique atom names.  OpenMM guesses the element from the atom name, so the file loads
+    fine -- but the export reads the element from the column itself and refuses
+    ("the structure has elements the model does not: ['']").  Counting it here makes the
+    normaliser trigger on files that do not lose atoms.
+    """
+    n = 0
+    with open(path) as f:
+        for line in f:
+            if line.startswith(ATOM_RECORDS) and not line[76:78].strip():
+                n += 1
+    return n
+
+
 def normalize_to(path, workdir=None, quiet=True):
     """Normalise `path` into a sibling file and return that path.
 
@@ -49,7 +66,7 @@ def normalize_to(path, workdir=None, quiet=True):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         got = _PDB(path).topology.getNumAtoms()
-    if got == want:
+    if got == want and count_blank_elements(path) == 0:
         return path
     if workdir:
         os.makedirs(workdir, exist_ok=True)

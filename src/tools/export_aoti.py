@@ -87,6 +87,16 @@ def main():
     if os.environ.get("DPCE_AOTI_CUBLASLT") == "1":
         torch.backends.cuda.preferred_blas_library("cublaslt")
         print("  (preferred_blas_library = cublaslt)")
+    # DPCE_AOTI_NO_PATTERN_MATCHER=1 skips Inductor's pattern-match+replace passes.
+    # On some torch versions those passes die on this graph with
+    #     KeyError: 'val'   (pattern_matcher.py, n.meta["val"])
+    # because a node in the joint forward+backward graph carries no meta["val"].  It is
+    # an optional optimisation -- skipping it costs some fusions, not correctness -- so
+    # this switch is the way through when the version in use has the bug.  Opt-in.
+    if os.environ.get("DPCE_AOTI_NO_PATTERN_MATCHER") == "1":
+        import torch._inductor.config as icfg
+        icfg.pattern_matcher = False
+        print("  (pattern_matcher OFF: workaround for the meta['val'] KeyError)")
     print("=== exporting %s with AOTInductor, %s (this takes a few minutes) ==="
           % (tag, dt))
     ep = torch.export.export(wrap, (D,))
