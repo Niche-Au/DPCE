@@ -225,7 +225,33 @@ def export(tag, root=None, force=False, no_aoti=False, pdb=None):
 
     # --- IR.  Model-level: it does not depend on the atom count, so it is built once
     # and reused by every variant of the same model.
-    if not os.path.isfile(os.path.join(ir_pkg, "model.ir.json")):
+    #
+    # "The file exists" is not enough.  The IR package carries the model's *weights*
+    # (tensors.bin), and a model that is overwritten in place keeps its tag, so a stale
+    # package would build products out of the OLD weights -- while the manifest, which
+    # hashes the file on disk, records the NEW one.  The fingerprint would look right and
+    # the run would silently be the previous model.  That is not hypothetical: a
+    # collaborator made a second version of a model, overwrote the first, and spent a
+    # morning on results that were the discarded one.
+    #
+    # The IR records its source's sha256, so the check is a comparison, not new
+    # bookkeeping.  An IR from before that field existed has no recorded hash, and
+    # "unknown" is treated as stale -- the same rule the artifact sidecar follows.
+    ir_json = os.path.join(ir_pkg, "model.ir.json")
+    rebuild_ir = not os.path.isfile(ir_json)
+    if not rebuild_ir:
+        want = P.sha256_file(source)
+        try:
+            with open(ir_json) as _f:
+                rec = (json.load(_f).get("source") or {}).get("sha256")
+        except (ValueError, OSError):
+            rec = None
+        if rec != want:
+            LOG.warning("[1/5] IR package is stale -- the model has changed "
+                        "(%s -> %s); rebuilding rather than reusing it",
+                        (rec or "<no recorded hash>")[:16], want[:16])
+            rebuild_ir = True
+    if rebuild_ir:
         LOG.info("[1/5] IR package")
         os.makedirs(ir_dir, exist_ok=True)
         _run([_python(), os.path.join(_SRC, "tools", "g1_build_ir.py"), tag],

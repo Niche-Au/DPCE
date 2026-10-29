@@ -200,7 +200,15 @@ def fingerprint(model_path, natoms, ir, precision):
         "axis_neuron": int(g.get("axis_neuron", 0)),
         "precision": precision,
         "engine_build": engine_build(),
-        "tool_version": 1,
+        # Which IR the products were built from.  Normally identical to model_sha256;
+        # they differ exactly in the case that matters -- the IR package was reused
+        # across a model change, so the products carry the previous model's weights while
+        # model_sha256 (which hashes the file on disk) claims the new one.  Recording it
+        # turns an undetectable wrong-model state into a rebuild.
+        "ir_source_sha256": (ir.get("source") or {}).get("sha256"),
+        # Bumped when the set of fields or their meaning changes, so products built by an
+        # older rule are rebuilt once instead of being compared field-by-field.
+        "tool_version": 2,
     }
 
 
