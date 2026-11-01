@@ -115,6 +115,41 @@ def topology_to_pdb_text(topology):
 write_complete = write_atomic
 
 
+def _inherit_box(topology, system):
+    """Give a freshly built System the cell its topology already describes.
+
+    OpenMM's System starts as a 2 nm rectangular cube.  Handing a triclinic cell to a
+    Context afterwards either raises ("The box shape has changed from rectangular to
+    triclinic") -- if the caller did remember to announce the shape -- or, when they set
+    only the context's box, leaves the dynamics (and every position returned by
+    `getState(enforcePeriodicBox=True)`) in an orthogonal a x b x c cell while the PDB
+    still records a triclinic CRYST1.  That is a wrong simulation with no warning, and
+    the final structure is the first place it shows.
+
+    The stock class does not do this either, so every drop-in script has had to write the
+    same two lines.  Doing it here is a no-op for a topology with no cell, and for an
+    orthogonal cell it sets exactly what the caller would have set; an explicit
+    `setDefaultPeriodicBoxVectors()` afterwards still wins.
+    """
+    try:
+        bv = topology.getPeriodicBoxVectors()
+    except Exception:
+        return system
+    if bv is None:
+        return system
+    # Some OpenMM versions return a plain tuple of Vec3 in nanometres; this one returns a
+    # Quantity wrapping that tuple, whose Vec3 components are themselves Quantities.
+    # `setDefaultPeriodicBoxVectors` wants bare Vec3 in nm, so strip the unit when there
+    # is one -- observed on 8.5.2, and the reason this helper is not a one-liner.
+    try:
+        from openmm.unit import nanometer
+        bv = bv.value_in_unit(nanometer)
+    except AttributeError:
+        pass
+    system.setDefaultPeriodicBoxVectors(bv[0], bv[1], bv[2])
+    return system
+
+
 def _to_caller_order(x, order):
     """Engine (type-grouped) order -> the order the caller passed.
 
@@ -397,8 +432,9 @@ class DPCE(object):
                 "products for that structure." % (got, self.natoms))
 
         if not self.standalone:
-            return self.model().createSystem(topology,
-                                             particleNameLabeler=particleNameLabeler)
+            return _inherit_box(
+                topology, self.model().createSystem(
+                    topology, particleNameLabeler=particleNameLabeler))
 
         sys = openmm.System()
         names = []
@@ -424,7 +460,7 @@ class DPCE(object):
         if rc != 0:
             raise RuntimeError("could not attach the engine's force: %s"
                                % err.value.decode("utf-8", "replace"))
-        return sys
+        return _inherit_box(topology, sys)
 
     # -- analysis ---------------------------------------------------------------------
 

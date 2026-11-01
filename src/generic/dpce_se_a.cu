@@ -2062,8 +2062,9 @@ static __global__ void k_rij_refresh(const double* __restrict__ pos,
     if (j < 0) { mask[o] = 0; continue; }
     int sx, sy, sz;
     kn_unpack_shift((uint32_t)nlsh[o], sx, sy, sz);
-    // Same orthogonal-box convention as kn_nlist above; a triclinic cell would need
-    // the full sx*H[0..2] + sy*H[3..5] + sz*H[6..8] here and there.
+    // kn_shift applies the full box matrix whenever the cell is sheared (it falls back
+    // to the diagonal only when every off-diagonal entry is zero), so this is correct for
+    // a triclinic cell too.  The shift table is rebuilt wherever the box is uploaded.
     double shx, shy, shz;
     kn_shift(sx, sy, sz, H, shx, shy, shz);
     double dx = pos[j * 3]     + shx - pi[0];
@@ -2411,11 +2412,41 @@ static void skin_init(SeA* s) {
   s->skin_ready = 1;
 }
 
+/* The skin cannot be used on a sheared cell yet.
+ *
+ * Its displacement test (k_max_disp) converts a fractional step to Cartesian with the
+ * box's three DIAGONAL lengths.  For an orthogonal cell that is the whole matrix; for a
+ * sheared one the step has off-diagonal components too, so the bound under-reports the
+ * motion.  The list then stays "valid" past the point where a neighbour can have entered
+ * the cutoff, and the forces go wrong with no error -- the same silent failure the skin
+ * already produced once before it was disabled by default.
+ *
+ * Nothing has validated skin + triclinic, and the skin is off by default, so the honest
+ * thing is to turn it off here rather than compute a wrong rebuild decision.  Setting
+ * s->skin to 0 makes this run once: the next call returns immediately, and every later
+ * step takes the (default) rebuild-every-step path.
+ */
+static void skin_drop_if_sheared(SeA* s, const double* h_box) {
+  if (s->skin <= 0.0) return;
+  double offd = 0.0;
+  for (int a = 0; a < 3; ++a)
+    for (int c = 0; c < 3; ++c)
+      if (a != c) offd += fabs(h_box[a * 3 + c]);
+  if (offd <= 1e-9) return;
+  fprintf(stderr,
+          "[dpce] the neighbour-list skin (DPCE_SKIN=%g) is not supported for a sheared "
+          "cell; rebuilding the list every step instead.  This is the default path and "
+          "does not change the result.\n", s->skin);
+  fflush(stderr);
+  s->skin = 0.0;
+}
+
 extern "C" int dpce_se_a_nlist(void* h, const double* h_pos, const double* h_box,
                                const int* h_types) {
   SeA* s = (SeA*)h;
   int n = s->natoms, nsl = s->h.n_slots;
   skin_init(s);
+  skin_drop_if_sheared(s, h_box);
   NlBox b;
   int rc = nl_box(h_box, s->h.rcut + s->skin, b);
   if (rc != 0) return rc;
@@ -2444,6 +2475,7 @@ extern "C" int dpce_se_a_nlist_dev(void* h, const double* d_pos, const double* h
   SeA* s = (SeA*)h;
   int n = s->natoms, nsl = s->h.n_slots;
   skin_init(s);
+  skin_drop_if_sheared(s, h_box);
   NlBox b;
   int rc = nl_box(h_box, s->h.rcut + s->skin, b);
   if (rc != 0) return rc;
