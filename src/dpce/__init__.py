@@ -150,6 +150,142 @@ def _inherit_box(topology, system):
     return system
 
 
+def wrap_molecules(topology, positions, box_vectors=None):
+    """Put every molecule wholly inside the cell, without splitting any of them.
+
+    `getState(enforcePeriodicBox=True)` moves each atom on its own.  For a triclinic cell
+    it reduces every Cartesian axis using the box's diagonal entries, so the atoms end up
+    in an `a x b*sin(gamma) x c_z` prism rather than the parallelepiped CRYST1 describes
+    -- and any molecule straddling a face comes out divided between the two sides.  Both
+    results are lattice images, so neither is physically wrong; both look wrong in a
+    viewer, and the box no longer resembles the one the file declares.
+
+    This moves each molecule as a unit by a whole number of lattice vectors, picking the
+    image that puts all of its atoms inside `[0, 1)` when such an image exists.  When
+    none does -- a molecule whose centre sits on a face has that property for every
+    lattice image, because the shift moves all of them by a whole cell -- the molecule is
+    centred instead.  It stays whole either way; the atoms that cross a face are the same
+    ones that cross it in any ordinary periodic structure, which is what `pbc wrap` in a
+    viewer is for.
+
+    Molecules are the connected components of the topology's bond graph when it has one,
+    and residues when it does not.  Water files carry no bonds and one residue per
+    molecule, so the two rules agree there.
+
+    positions may carry units (what `getState` returns) or be a bare array in nanometres;
+    the return has the same form.  Nothing is written and no file is touched.
+    """
+    import numpy as np
+    from openmm import unit
+
+    if box_vectors is None:
+        box_vectors = topology.getPeriodicBoxVectors()
+        if box_vectors is None:
+            raise ValueError("wrap_molecules: this topology has no periodic box")
+    if hasattr(box_vectors, "value_in_unit"):
+        box_vectors = box_vectors.value_in_unit(unit.nanometer)
+    box = np.array([[float(v[i]) for i in range(3)] for v in box_vectors])
+
+    carries_unit = hasattr(positions, "value_in_unit")
+    if carries_unit:
+        pos = np.asarray(positions.value_in_unit(unit.nanometer), dtype=float)
+    else:
+        pos = np.asarray(positions, dtype=float)
+
+    frac = pos @ np.linalg.inv(box)
+
+    # Molecules = connected components of the bond graph when the topology carries one,
+    # otherwise residues.  A water file has no CONECT records and one residue per
+    # molecule, so both answers agree there; a system with real bonds must use them, or
+    # every residue of a chain would be moved on its own and the chain would be torn.
+    if list(topology.bonds()):
+        parent = list(range(topology.getNumAtoms()))
+
+        def root(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        for bond in topology.bonds():
+            ra, rb = root(bond[0].index), root(bond[1].index)
+            if ra != rb:
+                parent[ra] = rb
+        groups = {}
+        for i in range(topology.getNumAtoms()):
+            groups.setdefault(root(i), []).append(i)
+        molecules = list(groups.values())
+    else:
+        by_residue = {}
+        for atom in topology.atoms():
+            by_residue.setdefault(atom.residue.index, []).append(atom.index)
+        molecules = list(by_residue.values())
+
+    for atoms in molecules:
+        idx = np.asarray(atoms, dtype=int)
+        # A molecule that arrives already split -- the usual case after
+        # enforcePeriodicBox=True -- has its atoms a whole cell apart in fractional
+        # terms.  Fold it back together relative to its first atom first; otherwise
+        # every candidate image looks like it straddles and nothing is repaired.
+        mol = frac[idx]
+        mol = mol - np.round(mol - mol[0])
+        # An integer shift s has to satisfy  s >= -f_i  and  s < 1 - f_i  for every atom.
+        lo = (-mol).max(axis=0)
+        hi = (1.0 - mol).min(axis=0)
+        shift = np.ceil(lo - 1e-9)
+        if not np.all(shift <= hi + 1e-9):
+            # No lattice image fits entirely inside -- a molecule whose centre sits on a
+            # face has that property for every image, because a lattice shift moves all
+            # of them by a whole cell.  Centre it instead; the molecule stays whole and
+            # the few atoms that cross a face are the same ones that cross it in an
+            # ordinary periodic structure.
+            shift = -np.floor(mol.mean(axis=0))
+        frac[idx] = mol + shift
+
+    out = frac @ box
+    return (out * unit.nanometer) if carries_unit else out
+
+
+def _install_pdb_wrap():
+    """Make `PDBFile.writeFile` keep molecules whole inside the cell the file declares.
+
+    A script writes its final structure the usual way:
+
+        st = context.getState(getPositions=True, enforcePeriodicBox=True)
+        PDBFile.writeFile(topology, st.getPositions(), open(path, "w"))
+
+    and gets the `a x b*sin(gamma) x c_z` prism instead of the triclinic cell, plus
+    molecules divided at the faces.  The caller asked for "inside the box"; this makes
+    the box the one the file actually records.
+
+    Installed when this module is imported *after* `openmm.app`, which is the order every
+    script using the engine already has (`from openmm.app import *` comes first).  A
+    process that never imports openmm -- the export driver, which must stay free of it --
+    is not touched.
+    """
+    try:
+        from openmm.app import PDBFile
+    except Exception:
+        return
+    if getattr(PDBFile.writeFile, "_dpce_molecule_wrap", False):
+        return
+    original = PDBFile.writeFile
+
+    def writeFile(topology, positions, file=None, keepIds=False,
+                  extraParticleIdentifier="EP"):
+        if topology.getPeriodicBoxVectors() is not None:
+            try:
+                positions = wrap_molecules(topology, positions)
+            except Exception:
+                pass          # a structure we cannot group is written as given
+        if file is None:
+            file = sys.stdout
+        return original(topology, positions, file, keepIds, extraParticleIdentifier)
+
+    writeFile._dpce_molecule_wrap = True
+    PDBFile.writeFile = staticmethod(writeFile)
+
+
 def _to_caller_order(x, order):
     """Engine (type-grouped) order -> the order the caller passed.
 
@@ -322,6 +458,8 @@ class DPCE(object):
             return self.dir
         from tools.export_products import export
         self.dir, self.manifest, self.reused = export(self.tag, pdb=pdb, **self._export_kw)
+        P.mark_used(self.dir)
+        P.enforce_lru()
         return self.dir
 
     def _products_for(self, topology):
@@ -344,9 +482,23 @@ class DPCE(object):
                                % (self.tag, topology.getNumAtoms(),
                                   time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
             self.pdb = write_complete(gen, text)
+            generated = True
+        else:
+            generated = False
         # `pdb` is passed positionally to _ensure_products and must not also be in
         # _export_kw, which carries the caller's export options.
-        return self._ensure_products(self.pdb)
+        out = self._ensure_products(self.pdb)
+        if generated:
+            # One call, one structure, and the name carries a timestamp and a pid so
+            # nothing will ever ask for it again.  Delete it once the products that
+            # needed it exist, or products/.inputs becomes an archive of every run.
+            # A failed export keeps the file, which is the case where it is useful.
+            try:
+                os.unlink(self.pdb)
+            except OSError:
+                pass
+            self.pdb = None
+        return out
 
     # -- derived facts ---------------------------------------------------------------
 
@@ -714,3 +866,11 @@ class DeepPotentialModel(object):
 
     def __repr__(self):
         return "<DeepPotentialModel %s n=%s>" % (self._engine.tag, self._engine.natoms)
+
+
+# A script that imported openmm first and this module second -- which is what every
+# script using the engine does -- gets the PDB fix without calling anything.  The
+# condition is on sys.modules rather than a bare import so that the export path, which
+# must stay free of openmm, is not made to load it.
+if "openmm.app" in sys.modules:
+    _install_pdb_wrap()

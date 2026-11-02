@@ -497,6 +497,8 @@ def main():
     except Exception as e:
         LOG.error("export failed: %s", e)
         return 1
+    P.mark_used(d)
+    P.enforce_lru()
     LOG.info("%s  %s", "reused" if reused else "built", d)
     LOG.info("  model_sha256 %s", str(fp.get("model_sha256"))[:16])
     LOG.info("  natoms %s  types %s  precision %s  engine %s",

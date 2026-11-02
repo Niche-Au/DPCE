@@ -310,8 +310,25 @@ if cooling:
                   % (temp, pct, el, ns_per_day(ms)), flush=True)
             next_report -= 1.0
         if cfg.COOL_SAVE and temp <= next_save + 1e-9:
-            st = sim.context.getState(getPositions=True, enforcePeriodicBox=True)
-            p = st.getPositions()
+            # Wrap in FRACTIONAL coordinates, not with enforcePeriodicBox=True.
+            #
+            # OpenMM's own wrapping reduces each Cartesian axis using the box's diagonal
+            # entries.  For a triclinic cell that puts the atoms into an
+            # a x b*sin(gamma) x c_z prism: every position is still a lattice image, so
+            # the physics is unchanged, but the structure no longer fills the
+            # parallelepiped that the CRYST1 line describes, and every viewer draws it as
+            # an orthogonal cell.  Reducing the fractional coordinates keeps the atoms
+            # inside the cell the file actually declares.
+            st = sim.context.getState(getPositions=True)
+            boxv = st.getPeriodicBoxVectors().value_in_unit(nanometer)
+            box = np.array([[float(v[i]) for i in range(3)] for v in boxv])
+            fr = np.asarray(st.getPositions().value_in_unit(nanometer)) @ np.linalg.inv(box)
+            fr -= np.floor(fr)
+            # A Quantity, not a bare list of Vec3: PDBFile.writeFile only converts
+            # nanometres to the angstroms the file stores when the argument carries a
+            # unit.  A bare Vec3 is written as-is, which would shrink every snapshot by
+            # a factor of ten -- measured, not assumed.
+            p = (fr @ box) * nanometer
             top.setPeriodicBoxVectors(st.getPeriodicBoxVectors())
             f = "%s_T%03d.pdb" % (out, int(round(temp)))
             PDBFile.writeFile(top, p, open(f, "w"))

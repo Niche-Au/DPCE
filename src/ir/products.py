@@ -261,6 +261,95 @@ def status(model_path, natoms, ir, precision, root=None):
     return ("ok" if not diffs else "mismatch"), d, diffs, True
 
 
+KEEP_ENV = "DPCE_KEEP_PRODUCTS"
+DEFAULT_KEEP = 5
+# Never evict something used this recently.  A directory whose files are already open is
+# safe to delete (the inodes survive), but one about to be opened would silently pay for
+# a re-export, so recently used entries are left alone and the count may exceed `keep`
+# until they age out.
+GRACE_SECONDS = 600.0
+
+
+def mark_used(d):
+    """Record a use of the products in `d`, for the least-recently-used policy."""
+    try:
+        p = os.path.join(d, ".used")
+        with open(p, "a"):
+            pass
+        os.utime(p, None)
+    except OSError:
+        pass
+
+
+def _used_at(d):
+    try:
+        return os.path.getmtime(os.path.join(d, ".used"))
+    except OSError:
+        try:
+            return os.path.getmtime(d)
+        except OSError:
+            return 0.0
+
+
+def enforce_lru(root=None, keep=None):
+    """Delete the least recently used product directories beyond `keep`.
+
+    One model x atom count is one directory, about 45 MB.  That is a bounded cost, not a
+    growing one -- but a phase-diagram scan accumulates many atom counts over time, and
+    the ones not touched for months are dead weight.  The default keeps five;
+    `DPCE_KEEP_PRODUCTS=0` turns the policy off.
+
+    Deletion is by rename into `<root>/.trash/` first: a process that already has these
+    files open keeps its inodes, so the delete cannot pull a file out from under it.
+    """
+    root = root or products_root()
+    if keep is None:
+        try:
+            keep = int(os.environ.get(KEEP_ENV, DEFAULT_KEEP))
+        except (TypeError, ValueError):
+            keep = DEFAULT_KEEP
+    if keep <= 0 or not os.path.isdir(root):
+        return []
+
+    candidates = []
+    for stem in sorted(os.listdir(root)):
+        sd = os.path.join(root, stem)
+        if stem.startswith(".") or not os.path.isdir(sd):
+            continue
+        for name in sorted(os.listdir(sd)):
+            d = os.path.join(sd, name)
+            if (os.path.isdir(d) and name.startswith("n")
+                    and os.path.isfile(os.path.join(d, "manifest.json"))):
+                candidates.append(d)
+    if len(candidates) <= keep:
+        return []
+
+    candidates.sort(key=_used_at)
+    removed = []
+    now = time.time()
+    for d in candidates:
+        if len(candidates) - len(removed) <= keep:
+            break
+        if now - _used_at(d) < GRACE_SECONDS:
+            break                       # the rest are at least as recent
+        trash = os.path.join(root, ".trash")
+        try:
+            os.makedirs(trash, exist_ok=True)
+            dst = os.path.join(trash, "%s.%d" % (os.path.basename(d), os.getpid()))
+            if os.path.isdir(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            os.replace(d, dst)
+            shutil.rmtree(dst, ignore_errors=True)
+            removed.append(d)
+            try:
+                os.rmdir(os.path.dirname(d))
+            except OSError:
+                pass
+        except OSError:
+            break
+    return removed
+
+
 class Staging(object):
     """A directory products are written into before they are allowed to exist.
 
