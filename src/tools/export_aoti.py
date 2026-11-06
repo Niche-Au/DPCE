@@ -99,7 +99,17 @@ def main():
         print("  (pattern_matcher OFF: workaround for the meta['val'] KeyError)")
     print("=== exporting %s with AOTInductor, %s (this takes a few minutes) ==="
           % (tag, dt))
-    ep = torch.export.export(wrap, (D,))
+    try:
+        ep = torch.export.export(wrap, (D,))
+    except Exception as e:                       # noqa: BLE001 -- see below
+        # Single-element models (one type, e.g. Cu) hit a Dynamo signature-rewrite
+        # assertion in strict export ("Unexpectedly found a Tensor in the inputs")
+        # even though the module runs eagerly and traces under TorchScript.  The
+        # non-strict path skips that rewrite and produces an equivalent program; the
+        # eager-vs-artifact check below is what decides whether it is usable, so a
+        # bad non-strict export is still rejected rather than shipped.
+        print("  strict export failed (%s); retrying non-strict" % type(e).__name__)
+        ep = torch.export.export(wrap, (D,), strict=False)
     # A bare relative filename has no directory to make, and os.makedirs('')
     # raises rather than doing nothing.  See ir.paths.write_atomic.
     _d = os.path.dirname(out)

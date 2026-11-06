@@ -440,14 +440,21 @@ class Frontend:
         while node.op == "Identity" and guard < 10:
             node = self.g.node[node.inputs[0]]
             guard += 1
-        if node.op != "ConcatV2":
+        if node.op == "ConcatV2":
+            axis = int(np.asarray(self.val[node.inputs[-1]]).ravel()[0])
+            if axis != 1:
+                raise UnsupportedOp("descriptor concat axis %d != 1" % axis)
+            parts = node.inputs[:-1]
+            self.proof("descriptor_concat", node.name,
+                       {"axis": axis, "parts": list(parts)})
+        elif self.geo["type_count"] == 1:
+            # A single-element model has nothing to concatenate, so the graph emits
+            # the same chain without the ConcatV2 (Cu, Al, ... trained on one type).
+            # The descriptor node is then the one and only part.
+            parts = [node.name]
+            self.proof("descriptor_single_type", node.name, {"parts": list(parts)})
+        else:
             raise UnsupportedOp("descriptor output is %s, expected ConcatV2" % node.op)
-        axis = int(np.asarray(self.val[node.inputs[-1]]).ravel()[0])
-        if axis != 1:
-            raise UnsupportedOp("descriptor concat axis %d != 1" % axis)
-        parts = node.inputs[:-1]
-        self.proof("descriptor_concat", node.name,
-                   {"axis": axis, "parts": list(parts)})
 
         # each part is a chain of pure reshapes on top of the contraction
         cur = self.g.node[parts[0]]
@@ -489,7 +496,12 @@ class Frontend:
                                 "Mul by a constant" % div.op)
         s = self.g.node[div.inputs[0]]
         if s.op not in ("AddN", "AddV2", "Add"):
-            raise UnsupportedOp("descriptor sum over neighbor types is %s" % s.op)
+            # One center/neighbor type pair: there is nothing to sum, so the
+            # normalisation applies directly to that pair's G block -- a matmul in
+            # the uncompressed graph, a tabulated embedding in the compressed one.
+            if not (len(parts) == 1 and
+                    (s.op in ("BatchMatMulV2", "MatMul") or s.op in TABULATE_OPS)):
+                raise UnsupportedOp("descriptor sum over neighbor types is %s" % s.op)
         if width is None:
             raise UnsupportedOp("cannot read the flattened descriptor width")
         if width % axis_n:
